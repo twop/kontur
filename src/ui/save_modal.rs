@@ -2,12 +2,14 @@ use std::path::Path;
 
 use ratatui::{
     layout::{Constraint, Layout},
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
-use ratcn::{Dialog, Input};
+use ratcn::Input;
 
+use super::components::Dialog;
+use super::style::UI;
 use crate::actions::Action;
 use crate::export_import_content::resolve_save_path;
 use crate::state::{AppState, Mode};
@@ -30,6 +32,7 @@ pub(crate) fn save_dialog(cwd: &Path) -> Dialog<AppState, Action> {
     let cwd = cwd.to_string_lossy().into_owned();
 
     Dialog::new()
+        .style(|theme| UI.dialog(theme))
         .title(" \u{f0c7} save ")
         .outer_width(60)
         .on_dismiss(|| Action::SaveModalCancel)
@@ -49,22 +52,18 @@ pub(crate) fn save_dialog(cwd: &Path) -> Dialog<AppState, Action> {
 
             // ── Row 2: resolved path preview ──────────────────────────────────
             let input_text = save_input(ctx.state()).value();
-            let path_line = if !input_text.is_empty() {
+            let (label, path) = if !input_text.is_empty() {
                 let resolved = resolve_save_path(input_text);
-                Line::from(vec![
-                    Span::styled("   → ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        resolved.to_string_lossy().into_owned(),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])
+                ("   → ", resolved.to_string_lossy().into_owned())
             } else {
-                Line::from(vec![
-                    Span::styled("cwd: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(cwd, Style::default().fg(Color::DarkGray)),
-                ])
+                ("cwd: ", cwd)
             };
-            ctx.paint_widget(Paragraph::new(path_line), path_row);
+            ctx.paint(move |ctx| {
+                let muted = Style::default().fg(ctx.theme.muted_foreground);
+                let path_line =
+                    Line::from(vec![Span::styled(label, muted), Span::styled(path, muted)]);
+                ctx.widget(Paragraph::new(path_line), path_row);
+            });
         })
 }
 

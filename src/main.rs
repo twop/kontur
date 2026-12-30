@@ -9,6 +9,7 @@ pub mod scene_save;
 pub mod screen_space;
 pub mod startup_selection;
 pub mod state;
+pub mod theme;
 pub mod ui;
 pub mod update;
 pub mod viewport;
@@ -21,7 +22,6 @@ use clap::Parser;
 use geometry::{SPoint, SRect};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
-use ratcn::Theme;
 use ratcn::runtime::{EventResult, Ratcn};
 use startup_selection::io_scan_diagram_files::Backlink;
 use state::{AppState, ArrowDecorations, BlockMode, Edge, Mode, Node, Side};
@@ -198,7 +198,6 @@ fn main() -> color_eyre::Result<()> {
     // The ratcn runtime: retains each frame's components and routes events to
     // them.  Its messages are kontur's `Action`s, applied by the same `update`.
     let mut ratcn: Ratcn<AppState, Action> = Ratcn::new();
-    let theme = Theme::terminal();
 
     let mut key_log: Vec<String> = Vec::new();
 
@@ -270,6 +269,7 @@ fn main() -> color_eyre::Result<()> {
         };
 
         let is_dirty = save_state.is_dirty();
+        let theme = *theme::view_theme(&app);
         terminal.draw(|frame| {
             ui::render_app(
                 frame,
@@ -377,8 +377,7 @@ fn main() -> color_eyre::Result<()> {
                                                         &text,
                                                     )
                                             {
-                                                let _ =
-                                                    std::fs::write(&file_path, updated_host);
+                                                let _ = std::fs::write(&file_path, updated_host);
                                             }
                                         }
                                     }
@@ -391,7 +390,9 @@ fn main() -> color_eyre::Result<()> {
                                     {
                                         let (vp, nodes, edges) =
                                             scene_save::from_scene_save(snapshot);
+                                        let theme = app.theme;
                                         app = AppState::from_parts(nodes, edges, vp);
+                                        app.theme = theme;
                                         app.working_file = Some(PathBuf::from("scene.ktr"));
                                         save_state.mark_saved();
                                     }
@@ -401,7 +402,9 @@ fn main() -> color_eyre::Result<()> {
                                 if let Some((vp, nodes, edges)) =
                                     load_scene_file(std::fs::read_to_string(&path)?)
                                 {
+                                    let theme = app.theme;
                                     app = AppState::from_parts(nodes, edges, vp);
+                                    app.theme = theme;
                                     app.working_file = Some(path);
                                     app.working_backlink = backlink;
                                     if let Some(first) = app.nodes.first() {
@@ -537,6 +540,7 @@ fn mode_name(mode: &Mode) -> &'static str {
         Mode::MultiSelecting { .. } => "multi-select",
         Mode::MultiSelected { .. } => "multi-selected",
         Mode::CopyAsModal { .. } => "copy as",
+        Mode::ThemePicker { .. } => "theme",
         Mode::FileSelection(_) => "file selection",
     }
 }

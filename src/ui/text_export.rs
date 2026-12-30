@@ -158,11 +158,14 @@ pub fn render_selection_to_string(
     terminal
         .draw(|frame| {
             let area = frame.area();
+            // Only the symbols are read back, so any theme will do.
+            let theme = ratcn::Theme::terminal();
             // Edges first (they are drawn directly into buffer cells; nodes
             // then overdraw their interiors and borders on top).
             render_connections(
                 frame.buffer_mut(),
                 area,
+                &theme,
                 nodes,
                 &visible_edges_owned,
                 &vp,
@@ -173,7 +176,14 @@ pub fn render_selection_to_string(
             // subset is cleaner).
             let selected_nodes_owned: Vec<Node> =
                 selected_nodes.iter().map(|n| (*n).clone()).collect();
-            render_nodes(frame.buffer_mut(), area, &selected_nodes_owned, &vp, &mode);
+            render_nodes(
+                frame.buffer_mut(),
+                area,
+                &theme,
+                &selected_nodes_owned,
+                &vp,
+                &mode,
+            );
         })
         .ok()?;
 

@@ -34,6 +34,7 @@ kontur/
     ├── scene_save.rs
     ├── screen_space.rs
     ├── state.rs
+    ├── theme.rs
     ├── update.rs
     ├── viewport.rs
     ├── prop_panel.rs
@@ -44,12 +45,18 @@ kontur/
     └── ui/
         ├── mod.rs
         ├── canvas.rs
+        ├── components/
+        │   ├── mod.rs
+        │   ├── command_palette.rs
+        │   └── dialog.rs
         ├── copy_as_modal.rs
         ├── props.rs
         ├── save_modal.rs
         ├── select_diagram_file_modal.rs
         ├── status_bar.rs
-        └── text_export.rs
+        ├── style.rs
+        ├── text_export.rs
+        └── theme_palette.rs
 ```
 
 ---
@@ -60,11 +67,13 @@ kontur/
 
 - **src/main.rs** — Entry point: terminal setup/teardown, the ratcn host loop (events go to `Ratcn::handle_event` first, unhandled keys to the mode bindings), and side-effect dispatch (scene save/load, host-file backlink resync). Key functions: `bootstrap_small_demo_graph`, `load_scene_file`, `resolve_key`, `resolve_menu`.
 
-- **src/state.rs** — Central data model; the ELM Model. Key types: `AppState` (incl. `working_backlink`), `Node`, `NodeProperties`, `Edge`, `Mode` (incl. `CopyAsModal`, `FileSelection`), `BlockMode`, `EdgeMode`, `NodeId`, `EdgeId`, `GraphId`, `CornerStyle`, `TextAlignH`, `TextAlignV`, `NodePropChange`, `PropPanelCoord`.
+- **src/state.rs** — Central data model; the ELM Model. Key types: `AppState` (incl. `working_backlink`, `theme`), `Node`, `NodeProperties`, `Edge`, `Mode` (incl. `CopyAsModal`, `ThemePicker`, `FileSelection`), `BlockMode`, `EdgeMode`, `NodeId`, `EdgeId`, `GraphId`, `CornerStyle`, `TextAlignH`, `TextAlignV`, `NodePropChange`, `PropPanelCoord`.
 
 - **src/actions.rs** — All user action variants; the ELM Message type. Key types: `Action` (incl. `FileSelectionInput`/`FileSelectionConfirm` etc.), `CopyFormat`.
 
 - **src/update.rs** — Pure state-transition function; the ELM Update. Key functions/types: `update`, `UpdateResult`, `Effect` (incl. `LoadSceneFrom`), `wrap_for_format`.
+
+- **src/theme.rs** — The selectable `ratcn::Theme`s (Terminal default, Nord Night, ratcn presets) and the one painted this frame (the picker's live preview, else the session theme). Key items: `THEMES`, `ThemeId`, `DEFAULT_THEME`, `matching_themes`, `view_theme`.
 
 - **src/prop_panel.rs** — Data model and builders for the node/edge properties panel; also hosts the shared embedding-format icon constants (`ICON_MARKDOWN`/`ICON_PYTHON`/`ICON_RUST`/`ICON_PLAIN`). Key types/functions: `PropPanel`, `PropSection`, `PropItem`, `node_prop_panel`, `edge_prop_panel`.
 
@@ -80,6 +89,10 @@ kontur/
 
 - **src/ui/canvas.rs** — The canvas as ratcn components: a `Whiteboard` that paints edges and label overlays, with a non-focusable `NodeView` per visible node (hit-test geometry for future mouse input). Key types: `Whiteboard`, `NodeView`.
 
+- **src/ui/components/** — Vendored copies of ratcn 0.2.1's `Dialog` and `CommandPalette` (made like `cargo ratcn add`), whose styles gain a `border_style`; `mod.rs` lists the edits to re-apply on a ratcn upgrade. Key types: `Dialog`, `DialogStyle`, `CommandPalette`, `CommandPaletteItem`, `CommandPaletteStyle`.
+
+- **src/ui/style.rs** — kontur's own UI look beside the color theme (border shape for every panel and dialog). Key items: `UiStyle`, `UI`.
+
 - **src/ui/copy_as_modal.rs** — The "copy as" format picker: a ratcn `Dialog` holding a `List` of formats. Key function: `copy_as_dialog`.
 
 - **src/ui/props.rs** — Renders a `PropPanel` as a top-right overlay. Key function: `render_props_panel`.
@@ -87,6 +100,8 @@ kontur/
 - **src/ui/save_modal.rs** — The save-file ratcn `Dialog`: a filename `Input` plus a resolved-path preview. Key function: `save_dialog`.
 
 - **src/ui/select_diagram_file_modal.rs** — The startup fuzzy finder (`Mode::FileSelection`) as a ratcn `CommandPalette` showing kontur's own ranking (`.filter(false)`), with icons distinguishing native `.ktr` files from embedded backlinks. Key function: `file_selection_palette`.
+
+- **src/ui/theme_palette.rs** — The theme picker (`Mode::ThemePicker`): a ratcn `CommandPalette` over `matching_themes`, opened from the space menu. Key function: `theme_palette`.
 
 - **src/ui/status_bar.rs** — Renders the bottom status bar (dirty indicator + working file name). Key function: `render_status_bar`.
 

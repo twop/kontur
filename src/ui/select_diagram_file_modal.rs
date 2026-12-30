@@ -10,8 +10,8 @@
 // stays in `select_diagram_file::fuzzy_match_files`, and the palette shows the
 // ranked candidates as given.
 
-use ratcn::{CommandPalette, CommandPaletteItem};
-
+use super::components::{CommandPalette, CommandPaletteItem};
+use super::style::UI;
 use crate::actions::Action;
 use crate::export_import_content::SupportedEmbeddingType;
 use crate::prop_panel::{ICON_MARKDOWN, ICON_PYTHON, ICON_RUST};
@@ -82,6 +82,7 @@ pub fn file_selection_palette(
     };
 
     CommandPalette::new(items)
+        .style(|theme| UI.palette(theme))
         .filter(false)
         .query(
             |s: &AppState| fuzzy(s).map_or(super::empty_input(), FuzzyMatchingFiles::query),

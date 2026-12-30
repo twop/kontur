@@ -218,6 +218,7 @@ fn space_menu_items() -> Vec<Binding> {
         Binding::single((KeyCode::Char('l'), Action::LoadScene, "load scene")),
         Binding::single((KeyCode::Char('a'), Action::SelectAll, "select all")),
         Binding::single((KeyCode::Char('y'), Action::StartCopyAs, "copy as")),
+        Binding::single((KeyCode::Char('t'), Action::StartThemePicker, "select theme")),
     ]
 }
 
@@ -468,6 +469,13 @@ pub fn bindings_for_mode(mode: &Mode) -> Vec<Binding> {
             Binding::hint("jk", "choose format"),
             Binding::hint("enter", "copy"),
             Binding::hint("esc", "close"),
+        ],
+
+        Mode::ThemePicker { .. } => vec![
+            Binding::hint("↑↓", "preview theme"),
+            Binding::hint("enter", "apply"),
+            Binding::hint("esc", "cancel"),
+            Binding::hint("…", "type to search"),
         ],
 
         // ── MultiSelected (group of nodes selected) ───────────────────────────

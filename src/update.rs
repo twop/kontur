@@ -26,6 +26,7 @@ use crate::state::{
     GraphId, LinesVec, Mode, Node, NodeId, NodeLayoutMode, NodePropChange, Side, TextAlignH,
     Viewport, create_node_rect_with_padding,
 };
+use crate::theme::matching_themes;
 use crate::viewport::AnimationConfig;
 use ratcn::InputState;
 
@@ -371,6 +372,45 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                 }
 
                 return UpdateResult::Effect(Effect::CopyToClipboard(wrapped));
+            }
+        }
+
+        // ── Themes ────────────────────────────────────────────────────────────
+        Action::StartThemePicker => {
+            let prev = Box::new(state.mode.clone());
+            state.mode = Mode::ThemePicker {
+                query: InputState::default(),
+                cursor: Some(state.theme),
+                prev,
+            };
+        }
+
+        Action::ThemePickerQuery(next) => {
+            if let Mode::ThemePicker {
+                ref mut query,
+                ref mut cursor,
+                ..
+            } = state.mode
+            {
+                // New text re-ranks the list: highlight (and preview) the best
+                // match, which is the row the palette highlights too.
+                if next.value() != query.value() {
+                    *cursor = matching_themes(next.value()).first().copied();
+                }
+                *query = next;
+            }
+        }
+
+        Action::ThemePickerCursor(id) => {
+            if let Mode::ThemePicker { ref mut cursor, .. } = state.mode {
+                *cursor = Some(id);
+            }
+        }
+
+        Action::SetTheme(id) => {
+            state.theme = id;
+            if let Mode::ThemePicker { ref prev, .. } = state.mode {
+                state.mode = *prev.clone();
             }
         }
 
@@ -968,6 +1008,10 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                     state.mode = Mode::Normal;
                 }
                 // Esc from copy-as modal: save cursor, restore prev mode.
+                // Esc from the theme picker: drop the preview, keep the theme.
+                Mode::ThemePicker { ref prev, .. } => {
+                    state.mode = *prev.clone();
+                }
                 Mode::CopyAsModal { cursor, ref prev } => {
                     // Preserve the cursor position even when cancelling so
                     // re-opening the modal lands on the same item.
@@ -1198,4 +1242,72 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
     }
 
     UpdateResult::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{DEFAULT_THEME, ThemeId, view_theme};
+
+    const CANVAS: Size = Size {
+        width: 80,
+        height: 24,
+    };
+
+    fn app() -> AppState {
+        AppState::new(Viewport::new(SPoint::new(0, 0)), Mode::Normal)
+    }
+
+    fn gruvbox() -> ThemeId {
+        matching_themes("gruvbox")[0]
+    }
+
+    // Re-opening the picker starts on the theme in use, so Enter is a no-op.
+    #[test]
+    fn picker_opens_on_the_active_theme() {
+        let mut state = app();
+        state.theme = gruvbox();
+        update(&mut state, Action::StartThemePicker, CANVAS);
+        assert!(matches!(
+            state.mode,
+            Mode::ThemePicker { cursor: Some(id), .. } if id == gruvbox()
+        ));
+    }
+
+    // Searching previews the best match, but browsing must never switch the
+    // session's theme by itself.
+    #[test]
+    fn search_previews_without_committing() {
+        let mut state = app();
+        update(&mut state, Action::StartThemePicker, CANVAS);
+        update(
+            &mut state,
+            Action::ThemePickerQuery(InputState::new("gruv")),
+            CANVAS,
+        );
+        assert_eq!(view_theme(&state).name, "Gruvbox");
+        assert_eq!(state.theme, DEFAULT_THEME);
+    }
+
+    // Esc drops the preview: the old theme and the previous mode come back.
+    #[test]
+    fn cancel_reverts_the_preview() {
+        let mut state = app();
+        update(&mut state, Action::StartThemePicker, CANVAS);
+        update(&mut state, Action::ThemePickerCursor(gruvbox()), CANVAS);
+        update(&mut state, Action::Cancel, CANVAS);
+        assert!(matches!(state.mode, Mode::Normal));
+        assert_eq!(state.theme, DEFAULT_THEME);
+        assert_eq!(view_theme(&state).name, DEFAULT_THEME.theme().name);
+    }
+
+    // Choosing a theme applies it and closes the picker.
+    #[test]
+    fn choosing_applies_and_closes() {
+        let mut state = app();
+        update(&mut state, Action::StartThemePicker, CANVAS);
+        update(&mut state, Action::SetTheme(gruvbox()), CANVAS);
+        assert!(matches!(state.mode, Mode::Normal));
+        assert_eq!(state.theme, gruvbox());
+    }
 }

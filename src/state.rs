@@ -9,6 +9,7 @@ use crate::actions::CopyFormat;
 use crate::geometry::{Padding, SPoint, SRect};
 use crate::startup_selection::io_scan_diagram_files::Backlink;
 use crate::startup_selection::select_diagram_file::FileSelectionState;
+use crate::theme::{DEFAULT_THEME, ThemeId};
 pub use crate::viewport::{AnimationConfig, Viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -323,6 +324,16 @@ pub enum Mode {
         cursor: CopyFormat,
         prev: Box<Mode>,
     },
+    /// Theme picker: a searchable list of every theme.
+    ///
+    /// `query` is the search text; `cursor` is the highlighted theme, which is
+    /// previewed (see [`crate::theme::view_theme`]) but only applied on confirm.
+    /// `prev` is the mode to restore on Cancel (Esc) or after picking.
+    ThemePicker {
+        query: ratcn::InputState,
+        cursor: Option<ThemeId>,
+        prev: Box<Mode>,
+    },
     SelectedBlock(NodeId, BlockMode),
     SelectedEdge(EdgeId, EdgeMode),
     /// Jump-to-node/edge selection mode (inspired by vimium/hop.nvim).
@@ -388,6 +399,8 @@ pub struct AppState {
     pub edges: Vec<Edge>,
     pub vp: Viewport,
     pub mode: Mode,
+    /// The theme everything is painted with; kept for the session only.
+    pub theme: ThemeId,
 
     /// Path to .ktr file, None -> hasn't saved yet
     pub working_file: Option<PathBuf>,
@@ -414,6 +427,7 @@ impl AppState {
             edges: Vec::new(),
             vp,
             mode,
+            theme: DEFAULT_THEME,
             working_file: None,
             last_node_props: None,
             last_edge_props: None,
@@ -446,6 +460,7 @@ impl AppState {
             edges,
             vp,
             mode: Mode::Normal,
+            theme: DEFAULT_THEME,
             working_file: None,
             last_node_props: None,
             last_edge_props: None,

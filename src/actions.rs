@@ -12,6 +12,7 @@ use ratcn::InputState;
 use crate::export_import_content::SupportedEmbeddingType;
 use crate::geometry::Dir;
 use crate::state::{EdgeEnd, EdgeId, EdgePropChange, NodeId, NodePropChange, Side};
+use crate::theme::ThemeId;
 
 // ── Copy-as format ────────────────────────────────────────────────────────────
 
@@ -142,6 +143,16 @@ pub enum Action {
     /// Perform the actual copy-to-clipboard with the given format wrapper.
     /// Emitted by the `CopyAsModal` format list when a format is chosen.
     CopyAs(CopyFormat),
+
+    // ── Themes ────────────────────────────────────────────────────────────────
+    /// Open the theme picker.
+    StartThemePicker,
+    /// The theme picker's search text was edited (text or cursor).
+    ThemePickerQuery(InputState),
+    /// Move the theme picker's highlight (previewing that theme).
+    ThemePickerCursor(ThemeId),
+    /// Switch to the given theme, closing the picker if it is open.
+    SetTheme(ThemeId),
 
     // ── Application ───────────────────────────────────────────────────────────
     Quit,

@@ -5,8 +5,10 @@
 // whole scene in that format, Esc closes.
 
 use ratatui::text::Line;
-use ratcn::{Dialog, List, ListItem};
+use ratcn::{List, ListItem};
 
+use super::components::Dialog;
+use super::style::UI;
 use crate::actions::{Action, CopyFormat};
 use crate::export_import_content::SupportedEmbeddingType;
 use crate::prop_panel::{ICON_MARKDOWN, ICON_PLAIN, ICON_PYTHON, ICON_RUST};
@@ -34,6 +36,7 @@ const FORMATS: [(&str, &str, CopyFormat); 4] = [
 
 pub(crate) fn copy_as_dialog() -> Dialog<AppState, Action> {
     Dialog::new()
+        .style(|theme| UI.dialog(theme))
         .title(" copy as ")
         .outer_width(28)
         .on_dismiss(|| Action::Cancel)

@@ -3,8 +3,10 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Padding, Paragraph, Widget},
 };
+
+use ratcn::{Theme, color::dim};
 
 use crate::{
     prop_panel::{PropItem, PropPanel, PropSection},
@@ -64,51 +66,51 @@ impl PropStyle {
     }
 }
 
-fn prop_style_icon(tier: ItemTier) -> PropStyle {
+fn prop_style_icon(theme: &Theme, tier: ItemTier) -> PropStyle {
     match tier {
         ItemTier::FocusedSelected | ItemTier::Selected => PropStyle {
-            fg: Color::Yellow,
+            fg: theme.primary,
             bold: false,
             italic: false,
         },
         ItemTier::Focused | ItemTier::Inactive => PropStyle {
-            fg: Color::Gray,
+            fg: theme.muted_foreground,
             bold: false,
             italic: false,
         },
     }
 }
 
-fn prop_style_text(tier: ItemTier) -> PropStyle {
+fn prop_style_text(theme: &Theme, tier: ItemTier) -> PropStyle {
     match tier {
         ItemTier::FocusedSelected => PropStyle {
-            fg: Color::Yellow,
+            fg: theme.primary,
             bold: true,
             italic: false,
         },
         ItemTier::Focused => PropStyle {
-            fg: Color::White,
+            fg: theme.foreground,
             bold: false,
             italic: false,
         },
         ItemTier::Selected => PropStyle {
-            fg: Color::Yellow,
+            fg: theme.primary,
             bold: true,
             italic: false,
         },
         ItemTier::Inactive => PropStyle {
-            fg: Color::DarkGray,
+            fg: dim(theme.muted_foreground, theme.surface, 40),
             bold: false,
             italic: false,
         },
     }
 }
 
-fn section_name_style(focused: bool) -> Style {
+fn section_name_style(theme: &Theme, focused: bool) -> Style {
     if focused {
-        Style::default().fg(Color::Gray).bold()
+        Style::default().fg(theme.muted_foreground).bold()
     } else {
-        Style::default().fg(Color::Gray)
+        Style::default().fg(theme.muted_foreground)
     }
 }
 
@@ -121,28 +123,32 @@ fn item_text_width(item: &PropItem) -> usize {
 
 // ── Line builders ─────────────────────────────────────────────────────────────
 
-fn section_header_line(section: &'static str, focused: bool) -> Line<'static> {
-    Line::from(vec![Span::styled(section, section_name_style(focused))])
+fn section_header_line(theme: &Theme, section: &'static str, focused: bool) -> Line<'static> {
+    Line::from(vec![Span::styled(
+        section,
+        section_name_style(theme, focused),
+    )])
 }
 
 /// Returns `[border_top, content, border_bottom]` lines for a section's items row.
 ///
-/// The focused item gets a cyan box-drawing border with 1-space horizontal padding.
+/// The focused item gets an underline in the theme's focus ring colour.
 /// All other items are laid out inline with `   ` (3-space) separators.
 fn section_item_lines(
+    theme: &Theme,
     section: &PropSection,
     section_idx: usize,
     focused: PropPanelCoord,
 ) -> [Line<'static>; 2] {
-    let cyan = Style::default().fg(Color::Cyan);
+    let ring = Style::default().fg(theme.ring);
 
     let mut items: Vec<Span<'static>> = vec![];
     let mut selection_spans: Vec<Span<'static>> = vec![];
 
     for (item_idx, item) in section.items.iter().enumerate() {
         let tier = item_tier(section_idx, item_idx, focused, item.selected);
-        let icon_style = prop_style_icon(tier).into_style();
-        let text_style = prop_style_text(tier).into_style();
+        let icon_style = prop_style_icon(theme, tier).into_style();
+        let text_style = prop_style_text(theme, tier).into_style();
         let is_focused = section_idx == focused.section && item_idx == focused.item;
 
         items.push(Span::styled(item.icon.to_owned(), icon_style));
@@ -151,7 +157,7 @@ fn section_item_lines(
 
         if is_focused {
             let dashes: String = "─".repeat(item_text_width(item));
-            selection_spans.push(Span::styled(format!("{}", dashes), cyan));
+            selection_spans.push(Span::styled(format!("{}", dashes), ring));
         } else {
             selection_spans.push(Span::raw(" ".repeat(item_text_width(item))));
         }
@@ -169,17 +175,17 @@ fn section_item_lines(
 
 // ── Panel entry point ─────────────────────────────────────────────────────────
 
-/// Build the ratatui `Line` list for a panel (shared by both render functions).
-fn build_panel_lines(panel: &PropPanel) -> Vec<Line<'static>> {
+/// Build the ratatui `Line` list for a panel.
+fn build_panel_lines(theme: &Theme, panel: &PropPanel) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::with_capacity(panel.sections.len() * 3);
     for (sec_idx, section) in panel.sections.iter().enumerate() {
         let is_focused_section = sec_idx == panel.focused.section;
         if let Some(section_name) = section.name {
-            lines.push(section_header_line(section_name, is_focused_section));
+            lines.push(section_header_line(theme, section_name, is_focused_section));
         }
 
         let [items_line, selection_underline_line] =
-            section_item_lines(section, sec_idx, panel.focused);
+            section_item_lines(theme, section, sec_idx, panel.focused);
 
         lines.push(items_line);
         lines.push(selection_underline_line);
@@ -202,12 +208,12 @@ fn panel_content_width(lines: &[Line<'_>]) -> u16 {
 }
 
 /// Render the property panel anchored to the **top-right** corner of `fa`.
-pub fn render_props_panel(buf: &mut Buffer, fa: Rect, panel: &PropPanel) {
+pub fn render_props_panel(buf: &mut Buffer, fa: Rect, theme: &Theme, panel: &PropPanel) {
     if panel.sections.is_empty() {
         return;
     }
 
-    let lines = build_panel_lines(panel);
+    let lines = build_panel_lines(theme, panel);
     let content_width = panel_content_width(&lines);
     let content_h = lines.len() as u16;
 
@@ -228,8 +234,9 @@ pub fn render_props_panel(buf: &mut Buffer, fa: Rect, panel: &PropPanel) {
             bottom: 0, // on the bottom we already have a new line for reserved for selection
         })
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_set(super::style::UI.border_set())
+        .border_style(Style::default().fg(theme.border))
+        .style(super::panel_style(theme));
 
     Clear.render(area, buf);
     Paragraph::new(lines).block(block).render(area, buf);

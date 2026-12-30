@@ -1,10 +1,13 @@
 pub mod canvas;
+pub mod components;
 pub mod copy_as_modal;
 pub mod props;
 pub mod save_modal;
 pub mod select_diagram_file_modal;
 pub mod status_bar;
+pub mod style;
 pub mod text_export;
+pub mod theme_palette;
 
 use std::path::Path;
 
@@ -20,6 +23,7 @@ use ratatui::{
 use ratcn::{Theme, runtime::Ratcn};
 
 use crate::actions::Action;
+use style::UI;
 
 use crate::path::{self, PathError};
 use crate::screen_space::Screen;
@@ -44,6 +48,17 @@ pub(crate) fn empty_input() -> &'static ratcn::InputState {
         static EMPTY: &'static ratcn::InputState = Box::leak(Box::default());
     }
     EMPTY.with(|empty| *empty)
+}
+
+/// The canvas: the theme's background and body text.
+pub(crate) fn canvas_style(theme: &Theme) -> Style {
+    Style::default().bg(theme.background).fg(theme.foreground)
+}
+
+/// A floating panel (hints, properties, debug): the theme's raised surface,
+/// the same fill ratcn's dialogs use.
+pub(crate) fn panel_style(theme: &Theme) -> Style {
+    Style::default().bg(theme.surface).fg(theme.foreground)
 }
 
 // ── Shared layout helpers ─────────────────────────────────────────────────────
@@ -126,7 +141,13 @@ pub(crate) fn node_placement(
 }
 
 /// Paint one node at its precomputed `placement`.
-pub(crate) fn render_node(buf: &mut Buffer, node: &Node, placement: NodePlacement, mode: &Mode) {
+pub(crate) fn render_node(
+    buf: &mut Buffer,
+    theme: &Theme,
+    node: &Node,
+    placement: NodePlacement,
+    mode: &Mode,
+) {
     let NodePlacement { area, borders } = placement;
 
     let editing = if let Mode::SelectedBlock(id, BlockMode::Editing { textarea, .. }) = mode
@@ -152,25 +173,27 @@ pub(crate) fn render_node(buf: &mut Buffer, node: &Node, placement: NodePlacemen
         CornerStyle::Rounded => BorderType::Rounded,
     };
 
-    // While editing:       yellow double border.
-    // While selected:      yellow border (single-select).
-    // While multi-selected: yellow border (consistent with single-select).
-    // Normal:              plain/rounded border per corner_style, default colour.
+    // While editing:       primary double border.
+    // While selected:      primary border (single-select).
+    // While multi-selected: primary border (consistent with single-select).
+    // Normal:              plain/rounded border per corner_style, foreground.
+    let selection = Style::default().fg(theme.primary);
     let block = if editing.is_some() {
         Block::default()
             .borders(borders)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(selection)
     } else if is_selected || is_multi_selected {
         Block::default()
             .borders(borders)
             .border_type(normal_border_type)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(selection)
     } else {
         Block::default()
             .borders(borders)
             .border_type(normal_border_type)
     }
+    .style(canvas_style(theme))
     .padding(node.padding.to_ratatui());
 
     let content_area = block.inner(area);
@@ -208,13 +231,14 @@ pub(crate) fn render_node(buf: &mut Buffer, node: &Node, placement: NodePlacemen
 pub(crate) fn render_nodes(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     vp: &Viewport,
     mode: &Mode,
 ) {
     for node in nodes {
         if let Some(placement) = node_placement(node, vp, area.as_size()) {
-            render_node(buf, node, placement, mode);
+            render_node(buf, theme, node, placement, mode);
         }
     }
 }
@@ -228,6 +252,7 @@ pub(crate) fn render_nodes(
 pub(crate) fn render_connections(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
@@ -254,17 +279,17 @@ pub(crate) fn render_connections(
                     }
 
                     let color = if is_selected {
-                        // Selected edge: everything in yellow (matches node
+                        // Selected edge: everything in primary (matches node
                         // selection colour).
-                        Color::Yellow
+                        theme.primary
                     } else {
-                        // Normal edge: arrowheads yellow, line segments white.
+                        // Normal edge: arrowheads primary, line segments foreground.
                         match sym {
                             PathSymbol::ArrowRight
                             | PathSymbol::ArrowLeft
                             | PathSymbol::ArrowDown
-                            | PathSymbol::ArrowUp => Color::Yellow,
-                            _ => Color::White,
+                            | PathSymbol::ArrowUp => theme.primary,
+                            _ => theme.foreground,
                         }
                     };
 
@@ -312,14 +337,14 @@ fn get_connection_center(nodes: &[Node], edge: &Edge) -> Option<SPoint> {
 ///
 /// Multiple errors are joined with `  |  `.  The bar is only drawn when there
 /// is at least one error.
-fn render_error_bar(buf: &mut Buffer, area: Rect, errors: &[String]) {
+fn render_error_bar(buf: &mut Buffer, area: Rect, theme: &Theme, errors: &[String]) {
     if errors.is_empty() {
         return;
     }
     let bar = Rect::new(area.x, area.y, area.width, 1);
     let text = errors.join("  |  ");
     Paragraph::new(text.as_str())
-        .style(Style::default().fg(Color::Red))
+        .style(Style::default().fg(theme.destructive))
         .render(bar, buf);
 }
 
@@ -327,9 +352,16 @@ fn render_error_bar(buf: &mut Buffer, area: Rect, errors: &[String]) {
 
 /// Render a single jump label at the given screen position.
 ///
-/// The matched prefix (already typed) is shown in DarkGray; the remaining
-/// suffix is shown as bold black text on a cyan background.
-fn render_jump_label(buf: &mut Buffer, area: Rect, label: &str, current: &str, pos: Position) {
+/// The matched prefix (already typed) is shown muted; the remaining suffix is
+/// shown bold on the theme's accent.
+fn render_jump_label(
+    buf: &mut Buffer,
+    area: Rect,
+    theme: &Theme,
+    label: &str,
+    current: &str,
+    pos: Position,
+) {
     use ratatui::style::Modifier;
     let Position { x, y } = pos;
     if x >= area.width || y >= area.height {
@@ -340,10 +372,10 @@ fn render_jump_label(buf: &mut Buffer, area: Rect, label: &str, current: &str, p
     let matched = &label[..matched_len];
     let rest = &label[matched_len..];
 
-    let matched_style = Style::default().fg(Color::DarkGray);
+    let matched_style = Style::default().fg(theme.muted_foreground);
     let hint_style = Style::default()
-        .fg(Color::Black)
-        .bg(Color::Cyan)
+        .fg(theme.primary_foreground)
+        .bg(theme.accent)
         .add_modifier(Modifier::BOLD);
 
     let spans = vec![
@@ -364,6 +396,7 @@ fn render_jump_label(buf: &mut Buffer, area: Rect, label: &str, current: &str, p
 fn render_selection_labels(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
@@ -386,6 +419,7 @@ fn render_selection_labels(
         render_jump_label(
             buf,
             area,
+            theme,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, node.rect.center()), viewport_rect.size),
@@ -411,6 +445,7 @@ fn render_selection_labels(
         render_jump_label(
             buf,
             area,
+            theme,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, center), viewport_rect.size),
@@ -428,6 +463,7 @@ fn render_selection_labels(
 fn render_connect_labels(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     vp: &Viewport,
     source_id: NodeId,
@@ -452,6 +488,7 @@ fn render_connect_labels(
         render_jump_label(
             buf,
             area,
+            theme,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, node.rect.center()), viewport_rect.size),
@@ -469,6 +506,7 @@ fn render_connect_labels(
 fn render_multi_select_labels(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     vp: &Viewport,
     node_labels: &[(NodeId, String)],
@@ -501,15 +539,16 @@ fn render_multi_select_labels(
         let matched = &label[..matched_len];
         let rest = &label[matched_len..];
 
-        let matched_style = Style::default().fg(Color::DarkGray);
-        // Already-selected nodes: green background; others: cyan background.
+        let matched_style = Style::default().fg(theme.muted_foreground);
+        // Already-selected nodes: primary background; others: accent (as in
+        // every other label overlay).
         let bg = if selected.contains(id) {
-            Color::Green
+            theme.primary
         } else {
-            Color::Cyan
+            theme.accent
         };
         let hint_style = Style::default()
-            .fg(Color::Black)
+            .fg(theme.primary_foreground)
             .bg(bg)
             .add_modifier(Modifier::BOLD);
 
@@ -539,6 +578,7 @@ fn render_multi_select_labels(
 fn render_tweak_endpoint_labels(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
@@ -565,6 +605,7 @@ fn render_tweak_endpoint_labels(
             render_jump_label(
                 buf,
                 area,
+                theme,
                 "s",
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -577,6 +618,7 @@ fn render_tweak_endpoint_labels(
             render_jump_label(
                 buf,
                 area,
+                theme,
                 "e",
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -590,6 +632,7 @@ fn render_tweak_endpoint_labels(
 fn render_tweak_side_labels(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     vp: &Viewport,
     node_id: NodeId,
@@ -614,6 +657,7 @@ fn render_tweak_side_labels(
             render_jump_label(
                 buf,
                 area,
+                theme,
                 label,
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -714,14 +758,19 @@ fn hint_table_data(bindings: &[crate::binding::Binding]) -> Vec<(String, String)
 ///
 /// `header` is displayed as the block title (e.g. the menu name or the current
 /// mode name).
-fn render_hints_panel(frame: &mut Frame, bindings: &[crate::binding::Binding], header: &str) {
+fn render_hints_panel(
+    frame: &mut Frame,
+    theme: &Theme,
+    bindings: &[crate::binding::Binding],
+    header: &str,
+) {
     let data = hint_table_data(bindings);
     if data.is_empty() {
         return;
     }
 
-    let key_style = Style::default().fg(Color::Yellow);
-    let desc_style = Style::default().fg(Color::Gray);
+    let key_style = Style::default().fg(theme.primary);
+    let desc_style = Style::default().fg(theme.muted_foreground);
 
     // Compute column widths from actual content.
     let key_col_w = data
@@ -765,8 +814,10 @@ fn render_hints_panel(frame: &mut Frame, bindings: &[crate::binding::Binding], h
     let block = Block::default()
         .title(title.as_str())
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_set(UI.border_set())
+        .border_style(Style::default().fg(theme.border))
+        // Unlike the other panels, the hints sit on the canvas itself.
+        .style(canvas_style(theme));
 
     let table = Table::new(
         rows,
@@ -793,6 +844,7 @@ fn render_hints_panel(frame: &mut Frame, bindings: &[crate::binding::Binding], h
 fn render_debug_panel(
     buf: &mut Buffer,
     fa: Rect,
+    theme: &Theme,
     title: &str,
     content: Paragraph,
     content_w: u16,
@@ -807,8 +859,9 @@ fn render_debug_panel(
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_set(UI.border_set())
+        .border_style(Style::default().fg(theme.border))
+        .style(panel_style(theme));
 
     Clear.render(area, buf);
     content.block(block).render(area, buf);
@@ -822,6 +875,7 @@ fn render_debug_panel(
 pub(crate) fn render_edge_shape_panel(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     nodes: &[Node],
     edges: &[Edge],
     mode: &Mode,
@@ -849,8 +903,8 @@ pub(crate) fn render_edge_shape_panel(
     let content_w = text.lines().map(|l| l.len()).max().unwrap_or(0) as u16;
     let content_h = text.lines().count() as u16;
 
-    let para = Paragraph::new(text).style(Style::default().fg(Color::Gray));
-    render_debug_panel(buf, area, " shape ", para, content_w, content_h);
+    let para = Paragraph::new(text).style(Style::default().fg(theme.muted_foreground));
+    render_debug_panel(buf, area, theme, " shape ", para, content_w, content_h);
 }
 
 // ── Key log bar ───────────────────────────────────────────────────────────────
@@ -873,12 +927,13 @@ fn render_key_log(frame: &mut Frame, key_log: &[String]) {
 pub(crate) fn render_canvas_overlays(
     buf: &mut Buffer,
     area: Rect,
+    theme: &Theme,
     state: &AppState,
     errors: &[String],
 ) {
     let (nodes, edges, vp, mode) = (&state.nodes, &state.edges, &state.vp, &state.mode);
 
-    render_error_bar(buf, area, errors);
+    render_error_bar(buf, area, theme, errors);
     if let Mode::Selecting {
         node_labels,
         edge_labels,
@@ -889,6 +944,7 @@ pub(crate) fn render_canvas_overlays(
         render_selection_labels(
             buf,
             area,
+            theme,
             nodes,
             edges,
             vp,
@@ -905,7 +961,16 @@ pub(crate) fn render_canvas_overlays(
         },
     ) = mode
     {
-        render_connect_labels(buf, area, nodes, vp, *source_id, node_labels, current);
+        render_connect_labels(
+            buf,
+            area,
+            theme,
+            nodes,
+            vp,
+            *source_id,
+            node_labels,
+            current,
+        );
     }
     if let Mode::MultiSelecting {
         node_labels,
@@ -913,13 +978,13 @@ pub(crate) fn render_canvas_overlays(
         selected,
     } = mode
     {
-        render_multi_select_labels(buf, area, nodes, vp, node_labels, current, selected);
+        render_multi_select_labels(buf, area, theme, nodes, vp, node_labels, current, selected);
     }
     if let Mode::SelectedEdge(edge_id, EdgeMode::TweakEndpoint) = mode {
-        render_tweak_endpoint_labels(buf, area, nodes, edges, vp, *edge_id);
+        render_tweak_endpoint_labels(buf, area, theme, nodes, edges, vp, *edge_id);
     }
     if let Mode::SelectedEdge(_, EdgeMode::TweakSide { node_id }) = mode {
-        render_tweak_side_labels(buf, area, nodes, vp, *node_id);
+        render_tweak_side_labels(buf, area, theme, nodes, vp, *node_id);
     }
 }
 
@@ -949,6 +1014,7 @@ pub fn render_app(
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(fa);
 
     frame.render_widget(ratatui::widgets::Clear, fa);
+    frame.buffer_mut().set_style(fa, canvas_style(theme));
 
     ratcn.render(frame, fa, state, theme, |ctx| {
         // The canvas projects onto the full frame, as the label/jump logic
@@ -956,13 +1022,13 @@ pub fn render_app(
         ctx.component("canvas", canvas::Whiteboard, fa);
 
         ctx.paint(move |ctx| {
-            let state = ctx.state();
+            let (state, theme) = (ctx.state(), ctx.theme);
             ctx.with_buffer(fa, |area, buf| {
-                render_edge_shape_panel(buf, area, &state.nodes, &state.edges, &state.mode);
+                render_edge_shape_panel(buf, area, theme, &state.nodes, &state.edges, &state.mode);
                 if let Mode::SelectedBlock(_, BlockMode::PropEditing { panel })
                 | Mode::SelectedEdge(_, EdgeMode::PropEditing { panel }) = &state.mode
                 {
-                    props::render_props_panel(buf, area, panel);
+                    props::render_props_panel(buf, area, theme, panel);
                 }
             });
         });
@@ -981,11 +1047,24 @@ pub fn render_app(
             Mode::CopyAsModal { .. } => {
                 ctx.modal("copy_as", copy_as_modal::copy_as_dialog(), fa);
             }
+            Mode::ThemePicker { query, .. } => {
+                ctx.modal(
+                    "theme",
+                    theme_palette::theme_palette(query.value(), state.theme),
+                    fa,
+                );
+            }
             _ => {}
         }
     });
 
-    render_hints_panel(frame, bindings, hints_header);
-    status_bar::render_status_bar(frame, status_area, state.working_file.as_deref(), is_dirty);
+    render_hints_panel(frame, theme, bindings, hints_header);
+    status_bar::render_status_bar(
+        frame,
+        status_area,
+        theme,
+        state.working_file.as_deref(),
+        is_dirty,
+    );
     // render_key_log(frame, _key_log);
 }

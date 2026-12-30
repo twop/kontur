@@ -45,19 +45,20 @@ impl Component<AppState, Action> for Whiteboard {
         // Queued after the nodes, so it paints above them.
         let errors = super::route_errors(&state.nodes, &state.edges);
         ctx.paint(move |ctx| {
-            let state = ctx.state();
+            let (state, theme) = (ctx.state(), ctx.theme);
             ctx.with_buffer(area, |area, buf| {
-                render_canvas_overlays(buf, area, state, &errors)
+                render_canvas_overlays(buf, area, theme, state, &errors)
             });
         });
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_, AppState>) {
-        let state = ctx.state();
+        let (state, theme) = (ctx.state(), ctx.theme);
         ctx.with_buffer(ctx.area(), |area, buf| {
             render_connections(
                 buf,
                 area,
+                theme,
                 &state.nodes,
                 &state.edges,
                 &state.vp,
@@ -82,9 +83,9 @@ impl Component<AppState, Action> for NodeView {
         let Some(node) = state.nodes.iter().find(|n| n.id == self.id) else {
             return;
         };
-        let placement = self.placement;
+        let (placement, theme) = (self.placement, ctx.theme);
         ctx.with_buffer(placement.area, |_, buf| {
-            render_node(buf, node, placement, &state.mode)
+            render_node(buf, theme, node, placement, &state.mode)
         });
     }
 }
