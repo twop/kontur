@@ -18,13 +18,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use crossterm::event::{KeyCode, KeyModifiers};
 use geometry::{SPoint, SRect};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
+use ratcn::Theme;
+use ratcn::runtime::{EventResult, Ratcn};
+use startup_selection::io_scan_diagram_files::Backlink;
 use state::{AppState, ArrowDecorations, BlockMode, Edge, Mode, Node, Side};
 use update::{UpdateResult, update};
 use viewport::Viewport;
 
+use crate::actions::Action;
 use crate::binding::{Binding, KeyBinding, bindings_for_mode};
 
 // ──  Clap CLI args ────────────────────────────────────────────────────────────────
@@ -171,6 +175,11 @@ fn bootstrap_small_demo_graph(app: &mut AppState) {
     });
 }
 
+fn load_scene_file(file_content: String) -> Option<(Viewport, Vec<Node>, Vec<Edge>)> {
+    let snapshot: scene_save::SceneSave = serde_json::from_str(&file_content).ok()?;
+    Some(scene_save::from_scene_save(snapshot))
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 fn main() -> color_eyre::Result<()> {
@@ -178,21 +187,64 @@ fn main() -> color_eyre::Result<()> {
 
     let args = AppArgs::parse();
 
-    crossterm::terminal::enable_raw_mode()?;
+    ratatui::crossterm::terminal::enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    crossterm::execute!(stdout, crossterm::terminal::EnterAlternateScreen)?;
+    ratatui::crossterm::execute!(stdout, ratatui::crossterm::terminal::EnterAlternateScreen)?;
+    // Mouse reporting for ratcn's components; switched off again when dropped.
+    let _input_modes = ratcn::crossterm::InputModes::new().mouse().enable()?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = ratatui::Terminal::new(backend)?;
 
+    // The ratcn runtime: retains each frame's components and routes events to
+    // them.  Its messages are kontur's `Action`s, applied by the same `update`.
+    let mut ratcn: Ratcn<AppState, Action> = Ratcn::new();
+    let theme = Theme::terminal();
+
     let mut key_log: Vec<String> = Vec::new();
 
-    let mut app = AppState::new(Viewport::new(SPoint::new(0, 0)), Mode::Normal);
-    bootstrap_small_demo_graph(&mut app);
-    // bootstrap_demo_graph(&mut app);
-    // Select the first node (Alpha) by default
-    if let Some(first) = app.nodes.first() {
-        app.mode = Mode::SelectedBlock(first.id, BlockMode::Selected);
-    }
+    let mut app = {
+        let path = args.path;
+        match path {
+            // TODO maybe come up with a better empty state than this
+            None => {
+                let mut app = AppState::new(Viewport::new(SPoint::new(0, 0)), Mode::Normal);
+                bootstrap_small_demo_graph(&mut app);
+                if let Some(first) = app.nodes.first() {
+                    app.mode = Mode::SelectedBlock(first.id, BlockMode::Selected);
+                }
+                app
+            }
+            Some(path) if path.is_file() => {
+                if let Some((vp, nodes, edges)) = load_scene_file(std::fs::read_to_string(&path)?) {
+                    let mut app = AppState::from_parts(nodes, edges, vp);
+                    app.working_file = Some(path);
+                    if let Some(first) = app.nodes.first() {
+                        app.mode = Mode::SelectedBlock(first.id, BlockMode::Selected);
+                    }
+                    app
+                } else {
+                    let mut app = AppState::new(Viewport::new(SPoint::new(0, 0)), Mode::Normal);
+                    bootstrap_small_demo_graph(&mut app);
+                    if let Some(first) = app.nodes.first() {
+                        app.mode = Mode::SelectedBlock(first.id, BlockMode::Selected);
+                    }
+                    app
+                }
+            }
+            Some(dir_path) => {
+                let items =
+                    startup_selection::io_scan_diagram_files::io_scan_path_for_kontur_files(
+                        dir_path,
+                    )
+                    .unwrap_or_default();
+                let fm = startup_selection::select_diagram_file::FuzzyMatchingFiles::new(items);
+                let mode = Mode::FileSelection(
+                    startup_selection::select_diagram_file::FileSelectionState::FuzzyMatching(fm),
+                );
+                AppState::new(Viewport::new(SPoint::new(0, 0)), mode)
+            }
+        }
+    };
 
     let cwd = std::env::current_dir().unwrap_or_default();
 
@@ -221,14 +273,12 @@ fn main() -> color_eyre::Result<()> {
         terminal.draw(|frame| {
             ui::render_app(
                 frame,
-                &app.nodes,
-                &app.edges,
-                &app.vp,
-                &app.mode,
+                &mut ratcn,
+                &app,
+                &theme,
                 &bindings,
                 hints_header,
                 &key_log,
-                app.working_file.as_deref(),
                 is_dirty,
                 &cwd,
             );
@@ -239,129 +289,211 @@ fn main() -> color_eyre::Result<()> {
         // avoid busy-looping when nothing is happening.
         let poll_ms = if app.vp.is_animating() { 33 } else { 60 };
 
-        if crossterm::event::poll(std::time::Duration::from_millis(poll_ms))? {
-            if let crossterm::event::Event::Key(key) = crossterm::event::read()? {
-                key_log.insert(0, format_key(key.code, key.modifiers));
+        if ratatui::crossterm::event::poll(std::time::Duration::from_millis(poll_ms))? {
+            let event = ratatui::crossterm::event::read()?;
 
-                let term_size = terminal.size()?;
-                let canvas_size = Size {
-                    width: term_size.width,
-                    height: term_size.height - 1,
-                };
+            let term_size = terminal.size()?;
+            let canvas_size = Size {
+                width: term_size.width,
+                height: term_size.height - 1,
+            };
 
-                // Walk bindings in order; the first match wins.
-                let mut matched_actions: Option<smallvec::SmallVec<[crate::actions::Action; 1]>> =
-                    None;
-                let mut clear_menu = true;
-
-                for b in bindings.iter() {
-                    match b {
-                        Binding::Single(inst) => {
-                            if inst.key.matches(key.code, key.modifiers) {
-                                matched_actions = Some(inst.actions.clone());
-                                break;
-                            }
-                        }
-                        Binding::Group {
-                            bindings: members, ..
-                        } => {
-                            if let Some(inst) = members
-                                .iter()
-                                .find(|inst| inst.key.matches(key.code, key.modifiers))
-                            {
-                                matched_actions = Some(inst.actions.clone());
-                                break;
-                            }
-                        }
-                        Binding::Menu { key: menu_key, .. } => {
-                            if menu_key.matches(key.code, key.modifiers) {
-                                clear_menu = false;
-                                // println!("hitting menu {name}");
-                                if let Some(pressed) = &mut menu_keys_sequence {
-                                    pressed.push(menu_key.clone());
-                                } else {
-                                    menu_keys_sequence = Some(vec![menu_key.clone()]);
-                                }
-                                break;
-                            }
-                        }
-                        Binding::Listen(listener) => {
-                            if let Some(a) = (listener.handler)(key) {
-                                matched_actions = Some(smallvec::smallvec![a]);
-                                break;
-                            }
-                        }
+            // ratcn components (dialogs, and later the canvas itself under the
+            // mouse) see every event first.  Keys none of them want come back
+            // `Ignored` and go to the mode bindings.
+            let matched_actions = match ratcn.handle_event(event.clone(), &app) {
+                EventResult::Emit(action) => Some(smallvec::smallvec![action]),
+                EventResult::Consumed => None,
+                EventResult::Ignored => match event {
+                    Event::Key(key) => {
+                        key_log.insert(0, format_key(key.code, key.modifiers));
+                        resolve_key(&bindings, key, &mut menu_keys_sequence)
                     }
-                }
+                    _ => None,
+                },
+            };
 
-                if clear_menu {
-                    menu_keys_sequence = None;
-                }
+            // A text field copied (Ctrl+C with a selection) or cut.
+            if let Some(text) = ratcn.take_clipboard()
+                && let Ok(mut clipboard) = arboard::Clipboard::new()
+            {
+                let _ = clipboard.set_text(text);
+            }
 
-                if let Some(actions) = matched_actions {
-                    let mut quit = false;
-                    let mut queue = VecDeque::from_iter(actions);
-                    while let Some(next) = queue.pop_front() {
-                        save_state.tick();
-                        match update(&mut app, next, canvas_size) {
-                            UpdateResult::Quit => {
-                                quit = true;
-                                break;
-                            }
-                            UpdateResult::Continue => {}
-                            UpdateResult::Actions(follow_up) => queue.extend(follow_up),
-                            UpdateResult::Effect(effect) => match effect {
-                                update::Effect::SaveSceneTo(ref path) => {
-                                    let snapshot =
-                                        scene_save::to_scene_save(&app.nodes, &app.edges, &app.vp);
-                                    if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-                                        // Create parent directories if needed.
-                                        if let Some(parent) = path.parent() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                        if std::fs::write(path, json).is_ok() {
-                                            app.working_file = Some(path.clone());
-                                            save_state.mark_saved();
-                                        }
+            if let Some(actions) = matched_actions {
+                let mut quit = false;
+                let mut queue = VecDeque::from_iter(actions);
+                while let Some(next) = queue.pop_front() {
+                    save_state.tick();
+                    match update(&mut app, next, canvas_size) {
+                        UpdateResult::Quit => {
+                            quit = true;
+                            break;
+                        }
+                        UpdateResult::Continue => {}
+                        UpdateResult::Actions(follow_up) => queue.extend(follow_up),
+                        UpdateResult::Effect(effect) => match effect {
+                            update::Effect::SaveSceneTo(ref path) => {
+                                let snapshot =
+                                    scene_save::to_scene_save(&app.nodes, &app.edges, &app.vp);
+                                if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+                                    // Create parent directories if needed.
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
                                     }
-                                }
-                                update::Effect::LoadScene => {
-                                    if let Ok(json) = std::fs::read_to_string("scene.ktr") {
-                                        if let Ok(snapshot) =
-                                            serde_json::from_str::<scene_save::SceneSave>(&json)
+                                    if std::fs::write(path, json).is_ok() {
+                                        app.working_file = Some(path.clone());
+                                        save_state.mark_saved();
+
+                                        // If this scene originated from an
+                                        // embedded backlink, also mirror the
+                                        // rendered diagram back into the
+                                        // host file.
+                                        if let Some(Backlink {
+                                            file_path,
+                                            source_path,
+                                            embedding_type,
+                                            ..
+                                        }) = app.working_backlink.clone()
+                                            && &source_path == path
+                                            && let Ok(host_content) =
+                                                std::fs::read_to_string(&file_path)
                                         {
-                                            let (vp, nodes, edges) =
-                                                scene_save::from_scene_save(snapshot);
-                                            app = AppState::from_parts(nodes, edges, vp);
-                                            app.working_file = Some(PathBuf::from("scene.ktr"));
-                                            save_state.mark_saved();
+                                            let all_ids: smallvec::SmallVec<
+                                                [crate::state::NodeId; 4],
+                                            > = app.nodes.iter().map(|n| n.id).collect();
+                                            if let Some(text) =
+                                                ui::text_export::render_selection_to_string(
+                                                    &app.nodes,
+                                                    &app.edges,
+                                                    &all_ids,
+                                                    &ui::text_export::ExportOptions::default(),
+                                                )
+                                                && let Some(updated_host) =
+                                                    export_import_content::resync_backlink_host_file(
+                                                        &host_content,
+                                                        &source_path,
+                                                        embedding_type,
+                                                        &text,
+                                                    )
+                                            {
+                                                let _ =
+                                                    std::fs::write(&file_path, updated_host);
+                                            }
                                         }
                                     }
                                 }
-                                update::Effect::CopyToClipboard(text) => {
-                                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                        let _ = clipboard.set_text(text);
+                            }
+                            update::Effect::LoadScene => {
+                                if let Ok(json) = std::fs::read_to_string("scene.ktr") {
+                                    if let Ok(snapshot) =
+                                        serde_json::from_str::<scene_save::SceneSave>(&json)
+                                    {
+                                        let (vp, nodes, edges) =
+                                            scene_save::from_scene_save(snapshot);
+                                        app = AppState::from_parts(nodes, edges, vp);
+                                        app.working_file = Some(PathBuf::from("scene.ktr"));
+                                        save_state.mark_saved();
                                     }
                                 }
-                            },
-                        }
+                            }
+                            update::Effect::LoadSceneFrom { path, backlink } => {
+                                if let Some((vp, nodes, edges)) =
+                                    load_scene_file(std::fs::read_to_string(&path)?)
+                                {
+                                    app = AppState::from_parts(nodes, edges, vp);
+                                    app.working_file = Some(path);
+                                    app.working_backlink = backlink;
+                                    if let Some(first) = app.nodes.first() {
+                                        app.mode =
+                                            Mode::SelectedBlock(first.id, BlockMode::Selected);
+                                    }
+                                    save_state.mark_saved();
+                                }
+                            }
+                            update::Effect::CopyToClipboard(text) => {
+                                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                    let _ = clipboard.set_text(text);
+                                }
+                            }
+                        },
                     }
+                }
 
-                    if quit {
-                        break;
-                    }
+                if quit {
+                    break;
                 }
             }
         }
     }
 
-    crossterm::terminal::disable_raw_mode()?;
-    crossterm::execute!(
+    ratatui::crossterm::terminal::disable_raw_mode()?;
+    ratatui::crossterm::execute!(
         terminal.backend_mut(),
-        crossterm::terminal::LeaveAlternateScreen
+        ratatui::crossterm::terminal::LeaveAlternateScreen
     )?;
 
     Ok(())
+}
+
+/// Walk `bindings` in order for `key`; the first match wins.
+///
+/// A `Binding::Menu` match pushes its key onto `menu_keys_sequence` (opening
+/// the next menu level); any other key closes the menu.
+fn resolve_key(
+    bindings: &[Binding],
+    key: KeyEvent,
+    menu_keys_sequence: &mut Option<Vec<KeyBinding>>,
+) -> Option<smallvec::SmallVec<[Action; 1]>> {
+    let mut matched_actions = None;
+    let mut clear_menu = true;
+
+    for b in bindings.iter() {
+        match b {
+            Binding::Single(inst) => {
+                if inst.key.matches(key.code, key.modifiers) {
+                    matched_actions = Some(inst.actions.clone());
+                    break;
+                }
+            }
+            Binding::Group {
+                bindings: members, ..
+            } => {
+                if let Some(inst) = members
+                    .iter()
+                    .find(|inst| inst.key.matches(key.code, key.modifiers))
+                {
+                    matched_actions = Some(inst.actions.clone());
+                    break;
+                }
+            }
+            Binding::Menu { key: menu_key, .. } => {
+                if menu_key.matches(key.code, key.modifiers) {
+                    clear_menu = false;
+                    // println!("hitting menu {name}");
+                    if let Some(pressed) = menu_keys_sequence {
+                        pressed.push(menu_key.clone());
+                    } else {
+                        *menu_keys_sequence = Some(vec![menu_key.clone()]);
+                    }
+                    break;
+                }
+            }
+            Binding::Listen(listener) => {
+                if let Some(a) = (listener.handler)(key) {
+                    matched_actions = Some(smallvec::smallvec![a]);
+                    break;
+                }
+            }
+            // Handled by a ratcn component, never here.
+            Binding::Hint { .. } => {}
+        }
+    }
+
+    if clear_menu {
+        *menu_keys_sequence = None;
+    }
+    matched_actions
 }
 
 /// Walk `bindings` following `prefix[0]` into a `Binding::Menu`, then recurse

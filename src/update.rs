@@ -7,25 +7,27 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Size;
-use ratatui_textarea::{CursorMove, Input, Key, TextArea};
+use ratatui_textarea::{CursorMove, Input, TextArea};
 
 use crate::actions::{Action, CopyFormat};
 use crate::export_import_content::{format_embedded_diagram, resolve_save_path};
 use crate::geometry::{CanvasRect, Dir, SPoint};
 use crate::labels::LabelIter;
 use crate::path;
-use crate::prop_panel::{copy_as_panel, edge_prop_panel, node_prop_panel};
+use crate::prop_panel::{edge_prop_panel, node_prop_panel};
 
 use smallvec::SmallVec;
 
+use crate::startup_selection::io_scan_diagram_files::Backlink;
+use crate::startup_selection::select_diagram_file::FileSelectionState;
 use crate::state::{
     AppState, ArrowDecorations, BlockMode, Edge, EdgeEnd, EdgeId, EdgeMode, EdgePropChange,
     GraphId, LinesVec, Mode, Node, NodeId, NodeLayoutMode, NodePropChange, Side, TextAlignH,
     Viewport, create_node_rect_with_padding,
 };
 use crate::viewport::AnimationConfig;
+use ratcn::InputState;
 
 // ── Per-action animation configs ──────────────────────────────────────────────
 
@@ -174,6 +176,15 @@ pub enum Effect {
     SaveSceneTo(PathBuf),
     /// Deserialize `scene.kontur` and replace the current scene.
     LoadScene,
+    /// Deserialize the `.ktr` scene at `path` and replace the current scene.
+    ///
+    /// When `backlink` is set, the scene originated from an embedded diagram
+    /// inside another file; the caller (`main.rs`) stores it on `AppState` so
+    /// future saves can be mirrored back into the host file.
+    LoadSceneFrom {
+        path: PathBuf,
+        backlink: Option<Backlink>,
+    },
     /// Copy the given string to the system clipboard.
     CopyToClipboard(String),
 }
@@ -203,61 +214,6 @@ fn make_textarea(text: &[String], align_h: ratatui::layout::Alignment) -> TextAr
     ta.set_alignment(align_h);
     ta.move_cursor(CursorMove::End);
     ta
-}
-
-/// Build a single-line `TextArea` for the save-file modal, optionally
-/// pre-filled with `prefill` (the stem of the current working file).
-fn make_save_modal_textarea(prefill: &str) -> TextArea<'static> {
-    let mut ta = TextArea::new(vec![prefill.to_string()]);
-    ta.set_cursor_line_style(ratatui::style::Style::default());
-    ta.remove_line_number();
-    ta.set_alignment(ratatui::layout::Alignment::Left);
-    ta.move_cursor(CursorMove::End);
-    ta
-}
-
-/// Convert a `crossterm::event::KeyEvent` into a `ratatui_textarea::Input`.
-///
-/// `ratatui_textarea` uses `ratatui`'s re-exported crossterm types, which may
-/// differ from the direct `crossterm` crate types.  We bridge the gap by
-/// constructing `Input` from its public fields.
-fn key_event_to_input(ev: crossterm::event::KeyEvent) -> Input {
-    use crossterm::event::KeyEventKind;
-
-    // Ignore key-release events (same as ratatui-textarea does internally).
-    if ev.kind == KeyEventKind::Release {
-        return Input::default();
-    }
-
-    let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = ev.modifiers.contains(KeyModifiers::ALT);
-    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
-
-    let key = match ev.code {
-        KeyCode::Char(c) => Key::Char(c),
-        KeyCode::Backspace => Key::Backspace,
-        KeyCode::Enter => Key::Enter,
-        KeyCode::Left => Key::Left,
-        KeyCode::Right => Key::Right,
-        KeyCode::Up => Key::Up,
-        KeyCode::Down => Key::Down,
-        KeyCode::Tab => Key::Tab,
-        KeyCode::Delete => Key::Delete,
-        KeyCode::Home => Key::Home,
-        KeyCode::End => Key::End,
-        KeyCode::PageUp => Key::PageUp,
-        KeyCode::PageDown => Key::PageDown,
-        KeyCode::Esc => Key::Esc,
-        KeyCode::F(n) => Key::F(n),
-        _ => Key::Null,
-    };
-
-    Input {
-        key,
-        ctrl,
-        alt,
-        shift,
-    }
 }
 
 // ── Edge side computation ─────────────────────────────────────────────────────
@@ -355,9 +311,15 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
         // ── Export: open "copy as" format picker (whole scene) ────────────────
         Action::StartCopyAs => {
-            let panel = copy_as_panel(state.last_copy_as);
+            let cursor = state.last_copy_as.unwrap_or(CopyFormat::Plain);
             let prev = Box::new(state.mode.clone());
-            state.mode = Mode::CopyAsModal { panel, prev };
+            state.mode = Mode::CopyAsModal { cursor, prev };
+        }
+
+        Action::CopyAsCursor(fmt) => {
+            if let Mode::CopyAsModal { ref mut cursor, .. } = state.mode {
+                *cursor = fmt;
+            }
         }
 
         // ── Export: perform copy with chosen format ───────────────────────────
@@ -392,6 +354,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                 // TODO figure out what to put in
                 let path_buf = &PathBuf::new();
 
+                let chosen = fmt;
                 let fmt = match fmt {
                     CopyFormat::Plain => None,
                     CopyFormat::Embedded(supported_embedding_type) => {
@@ -401,12 +364,9 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
                 let wrapped = format_embedded_diagram(&text, fmt, Some(path_buf), 0, None);
 
-                // Persist cursor + chosen format before closing.
-                if let Mode::CopyAsModal { ref panel, .. } = state.mode {
-                    state.last_copy_as = Some(panel.focused);
-                }
-                // Restore prev mode.
+                // Persist the chosen format, then restore prev mode.
                 if let Mode::CopyAsModal { ref prev, .. } = state.mode {
+                    state.last_copy_as = Some(chosen);
                     state.mode = *prev.clone();
                 }
 
@@ -424,9 +384,9 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                 return UpdateResult::Effect(Effect::SaveSceneTo(path.clone()));
             }
             // No working file yet: open the modal with an empty input.
-            let textarea = make_save_modal_textarea("");
+            let input = InputState::default();
             let prev = Box::new(state.mode.clone());
-            state.mode = Mode::SaveModal { textarea, prev };
+            state.mode = Mode::SaveModal { input, prev };
         }
 
         Action::OpenSaveAsModal => {
@@ -437,19 +397,24 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            let textarea = make_save_modal_textarea(prefill);
+            let input = InputState::new(prefill);
             let prev = Box::new(state.mode.clone());
-            state.mode = Mode::SaveModal { textarea, prev };
+            state.mode = Mode::SaveModal { input, prev };
+        }
+
+        Action::SaveModalInput(next) => {
+            if let Mode::SaveModal { ref mut input, .. } = state.mode {
+                *input = next;
+            }
         }
 
         Action::SaveModalConfirm => {
             if let Mode::SaveModal {
-                ref textarea,
+                ref input,
                 ref prev,
             } = state.mode
             {
-                let input = textarea.lines().first().map(|s| s.as_str()).unwrap_or("");
-                let path = resolve_save_path(input);
+                let path = resolve_save_path(input.value());
                 let prev_mode = *prev.clone();
                 state.mode = prev_mode;
                 return UpdateResult::Effect(Effect::SaveSceneTo(path));
@@ -468,6 +433,42 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
         }
 
         Action::LoadScene => return UpdateResult::Effect(Effect::LoadScene),
+
+        // ── Startup file selection ────────────────────────────────────────────
+        Action::FileSelectionQuery(query) => {
+            if let Mode::FileSelection(FileSelectionState::FuzzyMatching(ref mut fm)) = state.mode
+            {
+                fm.set_query(query);
+            }
+        }
+
+        Action::FileSelectionCursor(idx) => {
+            if let Mode::FileSelection(FileSelectionState::FuzzyMatching(ref mut fm)) = state.mode
+            {
+                fm.set_cursor(idx);
+            }
+        }
+
+        Action::FileSelectionConfirm(idx) => {
+            if let Mode::FileSelection(FileSelectionState::FuzzyMatching(ref fm)) = state.mode {
+                use crate::startup_selection::io_scan_diagram_files::DiagramScanItem;
+                match fm.item(idx) {
+                    Some(DiagramScanItem::NativeSource(path)) => {
+                        return UpdateResult::Effect(Effect::LoadSceneFrom {
+                            path: path.clone(),
+                            backlink: None,
+                        });
+                    }
+                    Some(DiagramScanItem::Backlink(bl)) => {
+                        return UpdateResult::Effect(Effect::LoadSceneFrom {
+                            path: bl.source_path.clone(),
+                            backlink: Some(bl.clone()),
+                        });
+                    }
+                    None => {}
+                }
+            }
+        }
 
         // ── Viewport panning (Normal mode) ────────────────────────────────────
         Action::Pan(dir, amount) => {
@@ -778,8 +779,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
         // ── Property panel navigation ─────────────────────────────────────────
         Action::PropNavUp => match state.mode {
             Mode::SelectedBlock(_, BlockMode::PropEditing { ref mut panel })
-            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel })
-            | Mode::CopyAsModal { ref mut panel, .. } => {
+            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel }) => {
                 panel.move_up();
             }
             _ => {}
@@ -787,8 +787,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
         Action::PropNavDown => match state.mode {
             Mode::SelectedBlock(_, BlockMode::PropEditing { ref mut panel })
-            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel })
-            | Mode::CopyAsModal { ref mut panel, .. } => {
+            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel }) => {
                 panel.move_down();
             }
             _ => {}
@@ -796,8 +795,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
         Action::PropNavLeft => match state.mode {
             Mode::SelectedBlock(_, BlockMode::PropEditing { ref mut panel })
-            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel })
-            | Mode::CopyAsModal { ref mut panel, .. } => {
+            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel }) => {
                 panel.move_left();
             }
             _ => {}
@@ -805,8 +803,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
         Action::PropNavRight => match state.mode {
             Mode::SelectedBlock(_, BlockMode::PropEditing { ref mut panel })
-            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel })
-            | Mode::CopyAsModal { ref mut panel, .. } => {
+            | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref mut panel }) => {
                 panel.move_right();
             }
             _ => {}
@@ -815,8 +812,9 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
         Action::ApplyCurrentPropItem => {
             let action = match state.mode {
                 Mode::SelectedBlock(_, BlockMode::PropEditing { ref panel })
-                | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref panel })
-                | Mode::CopyAsModal { ref panel, .. } => panel.current_action(),
+                | Mode::SelectedEdge(_, EdgeMode::PropEditing { ref panel }) => {
+                    panel.current_action()
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -970,14 +968,10 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
                     state.mode = Mode::Normal;
                 }
                 // Esc from copy-as modal: save cursor, restore prev mode.
-                Mode::CopyAsModal {
-                    ref panel,
-                    ref prev,
-                    ..
-                } => {
+                Mode::CopyAsModal { cursor, ref prev } => {
                     // Preserve the cursor position even when cancelling so
                     // re-opening the modal lands on the same item.
-                    state.last_copy_as = Some(panel.focused);
+                    state.last_copy_as = Some(cursor);
 
                     let prev_mode = *prev.clone();
                     state.mode = prev_mode;
@@ -988,15 +982,6 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
 
         // ── Text editing ──────────────────────────────────────────────────────
         Action::TextAreaInput(key_event) => {
-            // ── Save modal filename input ─────────────────────────────────────
-            if let Mode::SaveModal {
-                ref mut textarea, ..
-            } = state.mode
-            {
-                textarea.input(key_event_to_input(key_event));
-                return UpdateResult::Continue;
-            }
-
             // ── Node label editing ────────────────────────────────────────────
             if let Mode::SelectedBlock(
                 id,
@@ -1006,7 +991,7 @@ pub fn update(state: &mut AppState, action: Action, canvas_size: Size) -> Update
             ) = state.mode
                 && let Some(ref mut node) = state.nodes.iter_mut().find(|n| n.id == id)
             {
-                textarea.input(key_event_to_input(key_event));
+                textarea.input(Input::from(key_event));
                 let max_chars = textarea
                     .lines()
                     .iter()

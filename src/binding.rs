@@ -3,7 +3,7 @@
 // Declarative representation of the key → action mapping for each application
 // mode.  Used to render contextual hints and to document available shortcuts.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use smallvec::{smallvec, SmallVec};
 
 use crate::actions::Action;
@@ -155,6 +155,12 @@ pub enum Binding {
         name: &'static str,
         items: Vec<Binding>,
     },
+    /// Display-only: keys a ratcn component handles itself (e.g. the text
+    /// field in a dialog).  Shown in the hints panel, never dispatched.
+    Hint {
+        keys: &'static str,
+        description: &'static str,
+    },
 }
 
 impl Binding {
@@ -180,6 +186,10 @@ impl Binding {
             description,
             handler: Box::new(handler),
         })
+    }
+
+    pub fn hint(keys: &'static str, description: &'static str) -> Self {
+        Binding::Hint { keys, description }
     }
 
     /// Construct a menu binding with the given trigger key, display name, and
@@ -407,10 +417,8 @@ pub fn bindings_for_mode(mode: &Mode) -> Vec<Binding> {
 
         // ── SelectedBlock / PropEditing ───────────────────────────────────────
         // ── SelectedEdge / PropEditing ────────────────────────────────────────
-        // ── CopyAsModal ───────────────────────────────────────────────────────
         Mode::SelectedBlock(_, BlockMode::PropEditing { .. })
-        | Mode::SelectedEdge(_, EdgeMode::PropEditing { .. })
-        | Mode::CopyAsModal { .. } => vec![
+        | Mode::SelectedEdge(_, EdgeMode::PropEditing { .. }) => vec![
             Binding::group(
                 "move focus",
                 [
@@ -447,17 +455,19 @@ pub fn bindings_for_mode(mode: &Mode) -> Vec<Binding> {
             }),
         ],
 
-        // ── SaveModal (filename input for save-file dialog) ───────────────────
+        // ── Dialogs ───────────────────────────────────────────────────────────
+        // ratcn components (Input, List, CommandPalette) own the keys of these
+        // modal modes, so their entries only describe them for the hints panel.
         Mode::SaveModal { .. } => vec![
-            // Enter and Esc are named bindings that take priority over the
-            // catch-all Listen below (first match wins in the event loop).
-            Binding::single((KeyCode::Enter, Action::SaveModalConfirm, "save")),
-            Binding::single((KeyCode::Esc, Action::SaveModalCancel, "cancel")),
-            // Forward every other key verbatim to the TextArea widget.
-            Binding::listen("type filename", |ev| match ev.code {
-                KeyCode::Enter | KeyCode::Esc => None,
-                _ => Some(Action::TextAreaInput(ev)),
-            }),
+            Binding::hint("enter", "save"),
+            Binding::hint("esc", "cancel"),
+            Binding::hint("…", "type filename"),
+        ],
+
+        Mode::CopyAsModal { .. } => vec![
+            Binding::hint("jk", "choose format"),
+            Binding::hint("enter", "copy"),
+            Binding::hint("esc", "close"),
         ],
 
         // ── MultiSelected (group of nodes selected) ───────────────────────────
@@ -495,7 +505,13 @@ pub fn bindings_for_mode(mode: &Mode) -> Vec<Binding> {
             Binding::menu(KeyCode::Char(' '), "menu", multi_selected_menu_items()),
         ],
 
-        Mode::FileSelection(_) => vec![],
+        // ── FileSelection (startup fuzzy-find) ────────────────────────────────
+        Mode::FileSelection(_) => vec![
+            Binding::hint("↑↓", "move"),
+            Binding::hint("enter", "open"),
+            Binding::hint("esc", "quit"),
+            Binding::hint("…", "type to search"),
+        ],
     };
 
     bindings

@@ -1,9 +1,9 @@
 use ratatui::{
-    Frame,
+    buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget},
 };
 
 use crate::{
@@ -201,8 +201,8 @@ fn panel_content_width(lines: &[Line<'_>]) -> u16 {
         .unwrap_or(10) as u16
 }
 
-/// Render the property panel anchored to the **top-right** corner of the frame.
-pub fn render_props_panel(frame: &mut Frame, panel: &PropPanel) {
+/// Render the property panel anchored to the **top-right** corner of `fa`.
+pub fn render_props_panel(buf: &mut Buffer, fa: Rect, panel: &PropPanel) {
     if panel.sections.is_empty() {
         return;
     }
@@ -211,7 +211,6 @@ pub fn render_props_panel(frame: &mut Frame, panel: &PropPanel) {
     let content_width = panel_content_width(&lines);
     let content_h = lines.len() as u16;
 
-    let fa = frame.area();
     // +4 on each axis for the rounded border and padding
     let panel_w = (content_width + 4).min(fa.width);
     let panel_h = (content_h + 3).min(fa.height); // on the bottom there is already an empty line
@@ -232,45 +231,6 @@ pub fn render_props_panel(frame: &mut Frame, panel: &PropPanel) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-/// Render a [`PropPanel`] as a **centred** overlay modal.
-///
-/// Used by `CopyAsModal`.  Shares all line-building and style logic with
-/// [`render_props_panel`]; the only structural difference is the anchor point
-/// (centre of the frame rather than top-right corner).
-pub fn render_option_selection_modal(frame: &mut Frame, panel: &PropPanel, title: &'static str) {
-    if panel.sections.is_empty() {
-        return;
-    }
-
-    let lines = build_panel_lines(panel);
-    let content_width = panel_content_width(&lines);
-    let content_h = lines.len() as u16;
-
-    let fa = frame.area();
-    let panel_w = (content_width + 4).min(fa.width);
-    let panel_h = (content_h + 3).min(fa.height);
-
-    // Centre in the frame.
-    let x = fa.width.saturating_sub(panel_w) / 2;
-    let y = fa.height.saturating_sub(panel_h) / 2;
-    let area = Rect::new(x, y, panel_w, panel_h);
-
-    let block = Block::default()
-        .title(format!(" {} ", title))
-        .padding(Padding {
-            left: 1,
-            right: 1,
-            top: 1,
-            bottom: 0,
-        })
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray));
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    Clear.render(area, buf);
+    Paragraph::new(lines).block(block).render(area, buf);
 }

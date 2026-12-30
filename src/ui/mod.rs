@@ -1,29 +1,50 @@
+pub mod canvas;
+pub mod copy_as_modal;
 pub mod props;
 pub mod save_modal;
+pub mod select_diagram_file_modal;
 pub mod status_bar;
 pub mod text_export;
 
 use std::path::Path;
 
-use crossterm::event::KeyCode;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::{
+    Frame,
+    buffer::Buffer,
     layout::{Alignment, Constraint, Layout, Offset, Position, Rect, Size},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table},
-    Frame,
+    widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Widget},
 };
+use ratcn::{Theme, runtime::Ratcn};
+
+use crate::actions::Action;
 
 use crate::path::{self, PathError};
 use crate::screen_space::Screen;
 use crate::state::{
-    BlockMode, CornerStyle, Edge, EdgeId, EdgeMode, Mode, Node, NodeId, Side, TextAlignH, Viewport,
+    AppState, BlockMode, CornerStyle, Edge, EdgeId, EdgeMode, Mode, Node, NodeId, Side, TextAlignH,
+    Viewport,
 };
 use crate::{
     geometry::{CanvasRect, SPoint, SRect},
     state::TextAlignV,
 };
 use smallvec::SmallVec;
+
+// ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// An empty text field, for ratcn input bindings to read when the mode that
+/// owns the real one has already ended (a retained dialog can be asked once
+/// more between a mode change and the next frame).
+pub(crate) fn empty_input() -> &'static ratcn::InputState {
+    // `InputState` is not `Sync`, so one leaked instance per (UI) thread.
+    thread_local! {
+        static EMPTY: &'static ratcn::InputState = Box::leak(Box::default());
+    }
+    EMPTY.with(|empty| *empty)
+}
 
 // ── Shared layout helpers ─────────────────────────────────────────────────────
 
@@ -59,128 +80,159 @@ fn v_aligned_content_area(content_area: Rect, line_count: u16, align_v: TextAlig
 
 // ── Node rendering ────────────────────────────────────────────────────────────
 
-pub(crate) fn render_nodes(frame: &mut Frame, nodes: &[Node], vp: &Viewport, mode: &Mode) {
-    let frame_canvas_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
-    let editing = if let Mode::SelectedBlock(id, BlockMode::Editing { textarea, .. }) = mode {
-        Some((*id, textarea))
+/// Where a node lands on screen: its viewport-clipped rect, and which of its
+/// borders survive the clipping.
+///
+/// The canvas declares each node at `area` (its hit-test geometry) and paints
+/// it from the same placement, so the two cannot disagree.
+#[derive(Clone, Copy)]
+pub(crate) struct NodePlacement {
+    pub area: Rect,
+    pub borders: Borders,
+}
+
+/// Project `node` through `vp` onto a canvas of `canvas_size` cells, or `None`
+/// when no part of it is visible.
+pub(crate) fn node_placement(
+    node: &Node,
+    vp: &Viewport,
+    canvas_size: Size,
+) -> Option<NodePlacement> {
+    let frame_canvas_rect = CanvasRect::from_center(vp.animated_center(), canvas_size);
+    let node_rect = node.rect;
+    let clipped = node_rect.clip_by(frame_canvas_rect)?;
+
+    if clipped.size.width == 0 || clipped.size.height == 0 {
+        return None;
+    }
+
+    let mut borders = Borders::NONE;
+
+    if node_rect.left() == clipped.left() {
+        borders |= Borders::LEFT;
+    }
+    if node_rect.right() == clipped.right() {
+        borders |= Borders::RIGHT;
+    }
+    if node_rect.top() == clipped.top() {
+        borders |= Borders::TOP;
+    }
+    if node_rect.bottom() == clipped.bottom() {
+        borders |= Borders::BOTTOM;
+    }
+
+    let area = Screen::to_ratatui_rect(Screen::rect(vp, clipped), frame_canvas_rect.size);
+    Some(NodePlacement { area, borders })
+}
+
+/// Paint one node at its precomputed `placement`.
+pub(crate) fn render_node(buf: &mut Buffer, node: &Node, placement: NodePlacement, mode: &Mode) {
+    let NodePlacement { area, borders } = placement;
+
+    let editing = if let Mode::SelectedBlock(id, BlockMode::Editing { textarea, .. }) = mode
+        && *id == node.id
+    {
+        Some(textarea)
     } else {
         None
     };
 
-    for node in nodes {
-        let node_rect = node.rect;
-        let clipped = match node_rect.clip_by(frame_canvas_rect) {
-            Some(r) => r,
-            None => continue,
-        };
+    let is_selected = matches!(mode, Mode::SelectedBlock(id, _) if *id == node.id);
+    let is_multi_selected = match mode {
+        Mode::MultiSelected { ids } => ids.contains(&node.id),
+        Mode::MultiSelecting { selected, .. } => selected.contains(&node.id),
+        _ => false,
+    };
 
-        if clipped.size.width == 0 || clipped.size.height == 0 {
-            continue;
-        }
+    Clear.render(area, buf);
 
-        let mut borders = Borders::NONE;
+    // Normal (unselected) border type reflects the node's corner_style property.
+    let normal_border_type = match node.props.corner_style {
+        CornerStyle::Sharp => BorderType::Plain,
+        CornerStyle::Rounded => BorderType::Rounded,
+    };
 
-        if node_rect.left() == clipped.left() {
-            borders |= Borders::LEFT;
-        }
-        if node_rect.right() == clipped.right() {
-            borders |= Borders::RIGHT;
-        }
-        if node_rect.top() == clipped.top() {
-            borders |= Borders::TOP;
-        }
-        if node_rect.bottom() == clipped.bottom() {
-            borders |= Borders::BOTTOM;
-        }
+    // While editing:       yellow double border.
+    // While selected:      yellow border (single-select).
+    // While multi-selected: yellow border (consistent with single-select).
+    // Normal:              plain/rounded border per corner_style, default colour.
+    let block = if editing.is_some() {
+        Block::default()
+            .borders(borders)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(Color::Yellow))
+    } else if is_selected || is_multi_selected {
+        Block::default()
+            .borders(borders)
+            .border_type(normal_border_type)
+            .border_style(Style::default().fg(Color::Yellow))
+    } else {
+        Block::default()
+            .borders(borders)
+            .border_type(normal_border_type)
+    }
+    .padding(node.padding.to_ratatui());
 
-        let is_selected = matches!(mode, Mode::SelectedBlock(id, _) if *id == node.id);
-        let is_editing = editing.as_ref().is_some_and(|(id, _)| *id == node.id);
-        let is_multi_selected = match mode {
-            Mode::MultiSelected { ids } => ids.contains(&node.id),
-            Mode::MultiSelecting { selected, .. } => selected.contains(&node.id),
-            _ => false,
-        };
+    let content_area = block.inner(area);
+    block.render(area, buf);
 
-        let area = Screen::to_ratatui_rect(Screen::rect(vp, clipped), frame_canvas_rect.size);
-
-        frame.render_widget(Clear, area);
-
-        // Normal (unselected) border type reflects the node's corner_style property.
-        let normal_border_type = match node.props.corner_style {
-            CornerStyle::Sharp => BorderType::Plain,
-            CornerStyle::Rounded => BorderType::Rounded,
-        };
-
-        // While editing:       yellow double border.
-        // While selected:      yellow border (single-select).
-        // While multi-selected: yellow border (consistent with single-select).
-        // Normal:              plain/rounded border per corner_style, default colour.
-        let block = if is_editing {
-            Block::default()
-                .borders(borders)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Yellow))
-        } else if is_selected || is_multi_selected {
-            Block::default()
-                .borders(borders)
-                .border_type(normal_border_type)
-                .border_style(Style::default().fg(Color::Yellow))
+    if content_area.width > 0 && content_area.height > 0 {
+        if let Some(textarea) = editing {
+            // Render the TextArea widget inline — it owns cursor rendering.
+            let line_count = textarea.lines().len() as u16;
+            let ta_area = v_aligned_content_area(content_area, line_count, node.props.text_align_v);
+            // The +1 horizontal union is needed to accommodate the cursor
+            // character at the right edge without clipping it.
+            textarea.render(ta_area.union(ta_area.offset(Offset::new(1, 0))), buf);
         } else {
-            Block::default()
-                .borders(borders)
-                .border_type(normal_border_type)
+            use ratatui::text::Text;
+            let text = Text::from_iter(node.lines.iter().map(|l| Line::from(l.as_str())));
+            let text_align = match node.props.text_align_h {
+                TextAlignH::Left => Alignment::Left,
+                TextAlignH::Center => Alignment::Center,
+                TextAlignH::Right => Alignment::Right,
+            };
+            let v_aligned_area = v_aligned_content_area(
+                content_area,
+                text.lines.len() as u16,
+                node.props.text_align_v,
+            );
+            Paragraph::new(text)
+                .alignment(text_align)
+                .render(v_aligned_area, buf);
         }
-        .padding(node.padding.to_ratatui());
+    }
+}
 
-        let content_area = block.inner(area);
-        frame.render_widget(block, area);
-
-        if content_area.width > 0 && content_area.height > 0 {
-            if is_editing {
-                // Render the TextArea widget inline — it owns cursor rendering.
-                if let Some((_, textarea)) = &editing {
-                    let line_count = textarea.lines().len() as u16;
-                    let ta_area =
-                        v_aligned_content_area(content_area, line_count, node.props.text_align_v);
-                    // The +1 horizontal union is needed to accommodate the cursor
-                    // character at the right edge without clipping it.
-                    frame
-                        .render_widget(*textarea, ta_area.union(ta_area.offset(Offset::new(1, 0))));
-                }
-            } else {
-                use ratatui::text::Text;
-                let text = Text::from_iter(node.lines.iter().map(|l| Line::from(l.as_str())));
-                let text_align = match node.props.text_align_h {
-                    TextAlignH::Left => Alignment::Left,
-                    TextAlignH::Center => Alignment::Center,
-                    TextAlignH::Right => Alignment::Right,
-                };
-                let v_aligned_area = v_aligned_content_area(
-                    content_area,
-                    text.lines.len() as u16,
-                    node.props.text_align_v,
-                );
-                let para = Paragraph::new(text).alignment(text_align);
-                frame.render_widget(para, v_aligned_area);
-            }
+/// Paint every visible node onto a canvas covering `area`.
+pub(crate) fn render_nodes(
+    buf: &mut Buffer,
+    area: Rect,
+    nodes: &[Node],
+    vp: &Viewport,
+    mode: &Mode,
+) {
+    for node in nodes {
+        if let Some(placement) = node_placement(node, vp, area.as_size()) {
+            render_node(buf, node, placement, mode);
         }
     }
 }
 
 // ── Connection rendering ──────────────────────────────────────────────────────
 
-/// Draw all edges and return one error string per unimplemented route so the
-/// caller can surface them in the error bar.
+/// Draw all edges onto a canvas covering `area`.
 ///
 /// The selected edge (if any is identified by `mode`) is rendered in yellow to
 /// match the selection colour used for nodes.
 pub(crate) fn render_connections(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    area: Rect,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
     mode: &Mode,
-) -> Vec<String> {
+) {
     use crate::path::PathSymbol;
 
     let selected_edge_id = if let Mode::SelectedEdge(id, _) = mode {
@@ -189,8 +241,7 @@ pub(crate) fn render_connections(
         None
     };
 
-    let mut errors: Vec<String> = Vec::new();
-    let frame_rect = SRect::from_center(vp.animated_center(), frame.area().as_size());
+    let frame_rect = SRect::from_center(vp.animated_center(), area.as_size());
 
     for edge in edges {
         let is_selected = selected_edge_id == Some(edge.id);
@@ -218,26 +269,33 @@ pub(crate) fn render_connections(
                     };
 
                     let ratatui_pos =
-                        Screen::to_ratatui_point(Screen::point(vp, pt), frame.area().as_size());
+                        Screen::to_ratatui_point(Screen::point(vp, pt), area.as_size());
 
-                    if let Some(cell) = frame.buffer_mut().cell_mut(ratatui_pos) {
+                    if let Some(cell) = buf.cell_mut(ratatui_pos) {
                         cell.set_symbol(sym.to_symbol()).set_fg(color);
                     }
                 }
             }
-            Err(PathError::NodeNotFound) => {
-                // One or both nodes are missing — nothing to draw.
-            }
-            Err(PathError::NotImplemented(details)) => {
-                errors.push(format!(
-                    "unimplemented route: {:?} → {:?}",
-                    details.from_side, details.to_side
-                ));
-            }
+            // Missing nodes draw nothing; unimplemented routes are reported
+            // by `route_errors`.
+            Err(PathError::NodeNotFound) | Err(PathError::NotImplemented(_)) => {}
         }
     }
+}
 
-    errors
+/// One error string per edge whose route is not implemented yet, for the
+/// error bar.
+pub(crate) fn route_errors(nodes: &[Node], edges: &[Edge]) -> Vec<String> {
+    edges
+        .iter()
+        .filter_map(|edge| match path::calculate_path(nodes, edge) {
+            Err(PathError::NotImplemented(details)) => Some(format!(
+                "unimplemented route: {:?} → {:?}",
+                details.from_side, details.to_side
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 fn get_connection_center(nodes: &[Node], edge: &Edge) -> Option<SPoint> {
@@ -254,17 +312,15 @@ fn get_connection_center(nodes: &[Node], edge: &Edge) -> Option<SPoint> {
 ///
 /// Multiple errors are joined with `  |  `.  The bar is only drawn when there
 /// is at least one error.
-fn render_error_bar(frame: &mut Frame, errors: &[String]) {
+fn render_error_bar(buf: &mut Buffer, area: Rect, errors: &[String]) {
     if errors.is_empty() {
         return;
     }
-    let fa = frame.area();
-    let area = Rect::new(0, 0, fa.width, 1);
+    let bar = Rect::new(area.x, area.y, area.width, 1);
     let text = errors.join("  |  ");
-    frame.render_widget(
-        Paragraph::new(text.as_str()).style(Style::default().fg(Color::Red)),
-        area,
-    );
+    Paragraph::new(text.as_str())
+        .style(Style::default().fg(Color::Red))
+        .render(bar, buf);
 }
 
 // ── Selection label overlay ───────────────────────────────────────────────────
@@ -273,10 +329,10 @@ fn render_error_bar(frame: &mut Frame, errors: &[String]) {
 ///
 /// The matched prefix (already typed) is shown in DarkGray; the remaining
 /// suffix is shown as bold black text on a cyan background.
-fn render_jump_label(frame: &mut Frame, label: &str, current: &str, pos: Position) {
+fn render_jump_label(buf: &mut Buffer, area: Rect, label: &str, current: &str, pos: Position) {
     use ratatui::style::Modifier;
     let Position { x, y } = pos;
-    if x >= frame.area().width || y >= frame.area().height {
+    if x >= area.width || y >= area.height {
         return;
     }
 
@@ -296,18 +352,18 @@ fn render_jump_label(frame: &mut Frame, label: &str, current: &str, pos: Positio
     ];
 
     let label_w = label.chars().count() as u16;
-    let available_w = frame.area().width.saturating_sub(x);
+    let available_w = area.width.saturating_sub(x);
     let render_w = label_w.min(available_w);
     if render_w == 0 {
         return;
     }
 
-    let area = Rect::new(x, y, render_w, 1);
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    Paragraph::new(Line::from(spans)).render(Rect::new(x, y, render_w, 1), buf);
 }
 
 fn render_selection_labels(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    area: Rect,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
@@ -315,7 +371,7 @@ fn render_selection_labels(
     edge_labels: &[(EdgeId, String)],
     current: &str,
 ) {
-    let viewport_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
+    let viewport_rect = CanvasRect::from_center(vp.animated_center(), area.as_size());
     // ── Node labels ───────────────────────────────────────────────────────────
     for (id, label) in node_labels {
         if !label.starts_with(current) {
@@ -328,7 +384,8 @@ fn render_selection_labels(
         };
 
         render_jump_label(
-            frame,
+            buf,
+            area,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, node.rect.center()), viewport_rect.size),
@@ -352,7 +409,8 @@ fn render_selection_labels(
         };
 
         render_jump_label(
-            frame,
+            buf,
+            area,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, center), viewport_rect.size),
@@ -368,14 +426,15 @@ fn render_selection_labels(
 /// match the typed `current` prefix are labelled using the shared
 /// `render_jump_label` primitive.
 fn render_connect_labels(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    area: Rect,
     nodes: &[Node],
     vp: &Viewport,
     source_id: NodeId,
     node_labels: &[(NodeId, String)],
     current: &str,
 ) {
-    let viewport_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
+    let viewport_rect = CanvasRect::from_center(vp.animated_center(), area.as_size());
 
     for (id, label) in node_labels {
         if *id == source_id {
@@ -391,7 +450,8 @@ fn render_connect_labels(
         };
 
         render_jump_label(
-            frame,
+            buf,
+            area,
             label,
             current,
             Screen::to_ratatui_point(Screen::point(vp, node.rect.center()), viewport_rect.size),
@@ -407,7 +467,8 @@ fn render_connect_labels(
 /// with a **green** background to signal that they are currently in the
 /// selection set; all others use the standard **cyan** background.
 fn render_multi_select_labels(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    area: Rect,
     nodes: &[Node],
     vp: &Viewport,
     node_labels: &[(NodeId, String)],
@@ -416,7 +477,7 @@ fn render_multi_select_labels(
 ) {
     use ratatui::style::Modifier;
 
-    let viewport_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
+    let viewport_rect = CanvasRect::from_center(vp.animated_center(), area.as_size());
 
     for (id, label) in node_labels {
         if !label.starts_with(current) {
@@ -432,7 +493,7 @@ fn render_multi_select_labels(
             Screen::to_ratatui_point(Screen::point(vp, node.rect.center()), viewport_rect.size);
 
         let Position { x, y } = pos;
-        if x >= frame.area().width || y >= frame.area().height {
+        if x >= area.width || y >= area.height {
             continue;
         }
 
@@ -453,7 +514,7 @@ fn render_multi_select_labels(
             .add_modifier(Modifier::BOLD);
 
         let label_w = label.chars().count() as u16;
-        let available_w = frame.area().width.saturating_sub(x);
+        let available_w = area.width.saturating_sub(x);
         let render_w = label_w.min(available_w);
         if render_w == 0 {
             continue;
@@ -463,8 +524,7 @@ fn render_multi_select_labels(
             Span::styled(matched, matched_style),
             Span::styled(rest, hint_style),
         ];
-        let area = Rect::new(x, y, render_w, 1);
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        Paragraph::new(Line::from(spans)).render(Rect::new(x, y, render_w, 1), buf);
     }
 }
 
@@ -477,7 +537,8 @@ fn render_multi_select_labels(
 /// other.  Uses `path::edge_endpoints_ordered` for the ordering so update and
 /// render agree on which endpoint is which.
 fn render_tweak_endpoint_labels(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    area: Rect,
     nodes: &[Node],
     edges: &[Edge],
     vp: &Viewport,
@@ -493,7 +554,7 @@ fn render_tweak_endpoint_labels(
             None => return,
         };
 
-    let viewport_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
+    let viewport_rect = CanvasRect::from_center(vp.animated_center(), area.as_size());
 
     let left_node = nodes.iter().find(|n| n.id == left_node_id);
     let right_node = nodes.iter().find(|n| n.id == right_node_id);
@@ -502,7 +563,8 @@ fn render_tweak_endpoint_labels(
         let pt = crate::path::connection_point(node, left_side);
         if viewport_rect.contains(pt) {
             render_jump_label(
-                frame,
+                buf,
+                area,
                 "s",
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -513,7 +575,8 @@ fn render_tweak_endpoint_labels(
         let pt = crate::path::connection_point(node, right_side);
         if viewport_rect.contains(pt) {
             render_jump_label(
-                frame,
+                buf,
+                area,
                 "e",
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -524,13 +587,19 @@ fn render_tweak_endpoint_labels(
 
 /// Render h/j/k/l labels at the four connection points of the node whose side
 /// is being chosen, while in `EdgeMode::TweakSide`.
-fn render_tweak_side_labels(frame: &mut Frame, nodes: &[Node], vp: &Viewport, node_id: NodeId) {
+fn render_tweak_side_labels(
+    buf: &mut Buffer,
+    area: Rect,
+    nodes: &[Node],
+    vp: &Viewport,
+    node_id: NodeId,
+) {
     let node = match nodes.iter().find(|n| n.id == node_id) {
         Some(n) => n,
         None => return,
     };
 
-    let viewport_rect = CanvasRect::from_center(vp.animated_center(), frame.area().as_size());
+    let viewport_rect = CanvasRect::from_center(vp.animated_center(), area.as_size());
 
     let side_labels: &[(&str, Side)] = &[
         ("h", Side::Left),
@@ -543,7 +612,8 @@ fn render_tweak_side_labels(frame: &mut Frame, nodes: &[Node], vp: &Viewport, no
         let pt = crate::path::connection_point(node, *side);
         if viewport_rect.contains(pt) {
             render_jump_label(
-                frame,
+                buf,
+                area,
                 label,
                 "",
                 Screen::to_ratatui_point(Screen::point(vp, pt), viewport_rect.size),
@@ -577,7 +647,7 @@ fn key_label(code: &KeyCode) -> String {
 /// The `SHIFT` modifier is omitted when it is already implied by an uppercase
 /// character key (e.g. `SHIFT+h` is shown as `H`).
 fn binding_label(key: &crate::binding::KeyBinding) -> String {
-    use crossterm::event::KeyModifiers;
+    use ratatui::crossterm::event::KeyModifiers;
 
     let base = key_label(&key.key);
 
@@ -631,6 +701,9 @@ fn hint_table_data(bindings: &[crate::binding::Binding]) -> Vec<(String, String)
             crate::binding::Binding::Menu { key, name, .. } => {
                 let k = binding_label(key);
                 (k, format!("{} >", name))
+            }
+            crate::binding::Binding::Hint { keys, description } => {
+                (keys.to_string(), description.to_string())
             }
         })
         .collect()
@@ -718,13 +791,13 @@ fn render_hints_panel(frame: &mut Frame, bindings: &[crate::binding::Binding], h
 /// `content_w` / `content_h` are the inner dimensions of the content — the
 /// panel will add 2 cells on each axis for the border.
 fn render_debug_panel(
-    frame: &mut Frame,
+    buf: &mut Buffer,
+    fa: Rect,
     title: &str,
     content: Paragraph,
     content_w: u16,
     content_h: u16,
 ) {
-    let fa = frame.area();
     let panel_w = (content_w + 2).min(fa.width);
     let panel_h = (content_h + 2).min(fa.height);
     let x = 0;
@@ -737,8 +810,8 @@ fn render_debug_panel(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    frame.render_widget(Clear, area);
-    frame.render_widget(content.block(block), area);
+    Clear.render(area, buf);
+    content.block(block).render(area, buf);
 }
 
 // ── Edge shape debug panel ────────────────────────────────────────────────────
@@ -746,7 +819,13 @@ fn render_debug_panel(
 /// When an edge is selected (`EdgeMode::Selected`), render a top-right debug
 /// panel showing the [`ConnectorShape`] classification as a pretty-printed Rust
 /// value (`{:#?}`).
-fn render_edge_shape_panel(frame: &mut Frame, nodes: &[Node], edges: &[Edge], mode: &Mode) {
+pub(crate) fn render_edge_shape_panel(
+    buf: &mut Buffer,
+    area: Rect,
+    nodes: &[Node],
+    edges: &[Edge],
+    mode: &Mode,
+) {
     let Mode::SelectedEdge(edge_id, crate::state::EdgeMode::Selected) = mode else {
         return;
     };
@@ -771,7 +850,7 @@ fn render_edge_shape_panel(frame: &mut Frame, nodes: &[Node], edges: &[Edge], mo
     let content_h = text.lines().count() as u16;
 
     let para = Paragraph::new(text).style(Style::default().fg(Color::Gray));
-    render_debug_panel(frame, " shape ", para, content_w, content_h);
+    render_debug_panel(buf, area, " shape ", para, content_w, content_h);
 }
 
 // ── Key log bar ───────────────────────────────────────────────────────────────
@@ -787,31 +866,19 @@ fn render_key_log(frame: &mut Frame, key_log: &[String]) {
     );
 }
 
-// ── Top-level render ──────────────────────────────────────────────────────────
+// ── Canvas overlays ───────────────────────────────────────────────────────────
 
-pub fn render_app(
-    frame: &mut Frame,
-    nodes: &[Node],
-    edges: &[Edge],
-    vp: &Viewport,
-    mode: &Mode,
-    bindings: &[crate::binding::Binding],
-    hints_header: &str,
-    _key_log: &[String],
-    working_file: Option<&Path>,
-    is_dirty: bool,
-    cwd: &Path,
+/// Paint everything the canvas shows above its nodes: the route error bar and
+/// the label overlays of the label-driven modes.
+pub(crate) fn render_canvas_overlays(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &AppState,
+    errors: &[String],
 ) {
-    let fa = frame.area();
+    let (nodes, edges, vp, mode) = (&state.nodes, &state.edges, &state.vp, &state.mode);
 
-    // Reserve 1 row at the bottom for the status bar.
-    let [canvas_area, status_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(fa);
-
-    frame.render_widget(ratatui::widgets::Clear, fa);
-    let path_errors = render_connections(frame, nodes, edges, vp, mode);
-    render_nodes(frame, nodes, vp, mode);
-    render_error_bar(frame, &path_errors);
+    render_error_bar(buf, area, errors);
     if let Mode::Selecting {
         node_labels,
         edge_labels,
@@ -819,7 +886,16 @@ pub fn render_app(
         ..
     } = mode
     {
-        render_selection_labels(frame, nodes, edges, vp, node_labels, edge_labels, current);
+        render_selection_labels(
+            buf,
+            area,
+            nodes,
+            edges,
+            vp,
+            node_labels,
+            edge_labels,
+            current,
+        );
     }
     if let Mode::SelectedBlock(
         source_id,
@@ -829,7 +905,7 @@ pub fn render_app(
         },
     ) = mode
     {
-        render_connect_labels(frame, nodes, vp, *source_id, node_labels, current);
+        render_connect_labels(buf, area, nodes, vp, *source_id, node_labels, current);
     }
     if let Mode::MultiSelecting {
         node_labels,
@@ -837,28 +913,79 @@ pub fn render_app(
         selected,
     } = mode
     {
-        render_multi_select_labels(frame, nodes, vp, node_labels, current, selected);
+        render_multi_select_labels(buf, area, nodes, vp, node_labels, current, selected);
     }
     if let Mode::SelectedEdge(edge_id, EdgeMode::TweakEndpoint) = mode {
-        render_tweak_endpoint_labels(frame, nodes, edges, vp, *edge_id);
+        render_tweak_endpoint_labels(buf, area, nodes, edges, vp, *edge_id);
     }
     if let Mode::SelectedEdge(_, EdgeMode::TweakSide { node_id }) = mode {
-        render_tweak_side_labels(frame, nodes, vp, *node_id);
+        render_tweak_side_labels(buf, area, nodes, vp, *node_id);
     }
+}
+
+// ── Top-level render ──────────────────────────────────────────────────────────
+
+/// Draw one frame.
+///
+/// Everything that is (or will become) interactive is declared through
+/// `ratcn`: the canvas with its node components, the side panels, and the
+/// dialogs as modal layers.  The hints panel and status bar are painted onto
+/// the frame afterwards so they stay above (and undimmed by) any modal.
+pub fn render_app(
+    frame: &mut Frame,
+    ratcn: &mut Ratcn<AppState, Action>,
+    state: &AppState,
+    theme: &Theme,
+    bindings: &[crate::binding::Binding],
+    hints_header: &str,
+    _key_log: &[String],
+    is_dirty: bool,
+    cwd: &Path,
+) {
+    let fa = frame.area();
+
+    // Reserve 1 row at the bottom for the status bar.
+    let [_canvas_area, status_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(fa);
+
+    frame.render_widget(ratatui::widgets::Clear, fa);
+
+    ratcn.render(frame, fa, state, theme, |ctx| {
+        // The canvas projects onto the full frame, as the label/jump logic
+        // in `update` expects.
+        ctx.component("canvas", canvas::Whiteboard, fa);
+
+        ctx.paint(move |ctx| {
+            let state = ctx.state();
+            ctx.with_buffer(fa, |area, buf| {
+                render_edge_shape_panel(buf, area, &state.nodes, &state.edges, &state.mode);
+                if let Mode::SelectedBlock(_, BlockMode::PropEditing { panel })
+                | Mode::SelectedEdge(_, EdgeMode::PropEditing { panel }) = &state.mode
+                {
+                    props::render_props_panel(buf, area, panel);
+                }
+            });
+        });
+
+        match &ctx.state().mode {
+            Mode::FileSelection(fs) => {
+                ctx.modal(
+                    "open",
+                    select_diagram_file_modal::file_selection_palette(fs),
+                    fa,
+                );
+            }
+            Mode::SaveModal { .. } => {
+                ctx.modal("save", save_modal::save_dialog(cwd), fa);
+            }
+            Mode::CopyAsModal { .. } => {
+                ctx.modal("copy_as", copy_as_modal::copy_as_dialog(), fa);
+            }
+            _ => {}
+        }
+    });
+
     render_hints_panel(frame, bindings, hints_header);
-    render_edge_shape_panel(frame, nodes, edges, mode);
-    if let Mode::SelectedBlock(_, BlockMode::PropEditing { panel }) = mode {
-        props::render_props_panel(frame, panel);
-    }
-    if let Mode::SelectedEdge(_, EdgeMode::PropEditing { panel }) = mode {
-        props::render_props_panel(frame, panel);
-    }
-    if let Mode::CopyAsModal { panel, .. } = mode {
-        props::render_option_selection_modal(frame, panel, "copy as");
-    }
-    status_bar::render_status_bar(frame, status_area, working_file, is_dirty);
-    if let Mode::SaveModal { textarea, .. } = mode {
-        save_modal::render_save_modal(frame, canvas_area, textarea, working_file, cwd);
-    }
+    status_bar::render_status_bar(frame, status_area, state.working_file.as_deref(), is_dirty);
     // render_key_log(frame, _key_log);
 }

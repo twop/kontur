@@ -8,8 +8,7 @@
 // For nodes the panel is built by `node_prop_panel`.  Future element types
 // (edges, etc.) add their own builder functions without touching this file.
 
-use crate::actions::{Action, CopyFormat};
-use crate::export_import_content::SupportedEmbeddingType;
+use crate::actions::Action;
 use crate::path::PathSymbol;
 use crate::state::{
     ArrowDecorations, CornerStyle, EdgePropChange, NodeLayoutMode, NodePropChange, NodeProperties,
@@ -35,6 +34,12 @@ const ICON_ALIGN_RIGHT: &str = ""; // nf-fa-arrow_right
 const ICON_ALIGN_TOP: &str = ""; // nf-fa-arrow_up
 const ICON_ALIGN_V_CENTER: &str = ""; // nf-fa-arrows_v
 const ICON_ALIGN_BOTTOM: &str = ""; // nf-fa-arrow_down
+
+// Embedding format (shared by the copy-as dialog and the file-selection badges)
+pub const ICON_PLAIN: &str = "";
+pub const ICON_MARKDOWN: &str = ""; // nf-dev-markdown
+pub const ICON_PYTHON: &str = ""; // nf-dev-python
+pub const ICON_RUST: &str = ""; // nf-dev-rust
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
@@ -260,57 +265,6 @@ pub fn node_prop_panel(props: &NodeProperties, prev_coords: Option<PropPanelCoor
     }
 }
 
-// ── Copy-as format panel builder ──────────────────────────────────────────────
-
-/// Build a [`PropPanel`] for the "copy as" format picker.
-///
-/// One section — "Copy as" — with four items: plain, markdown, python, rust.
-/// The `selected` flag on the matching item reflects `last_format` so the
-/// previously chosen format is visually highlighted when the modal re-opens.
-pub fn copy_as_panel(prev_coords: Option<PropPanelCoord>) -> PropPanel {
-    let sections = vec![PropSection {
-        name: None,
-        items: vec![
-            PropItem {
-                icon: "",
-                label: "plain",
-                selected: false,
-                action: Action::CopyAs(CopyFormat::Plain),
-            },
-            PropItem {
-                icon: "",
-                label: "markdown",
-                selected: false,
-                action: Action::CopyAs(CopyFormat::Embedded(SupportedEmbeddingType::Markdown)),
-            },
-            PropItem {
-                icon: "",
-                label: "python",
-                selected: false,
-                action: Action::CopyAs(CopyFormat::Embedded(SupportedEmbeddingType::Python)),
-            },
-            PropItem {
-                icon: "", //
-                label: "rust",
-                selected: false,
-                action: Action::CopyAs(CopyFormat::Embedded(SupportedEmbeddingType::Rust)),
-            },
-        ],
-    }];
-
-    let panel = PropPanel {
-        sections,
-        focused: PropPanelCoord {
-            section: 0,
-            item: 0,
-        },
-    };
-
-    match prev_coords {
-        Some(prev) => panel.apply_coord(prev),
-        None => panel,
-    }
-}
 // ── Edge property panel builder ───────────────────────────────────────────────
 
 /// Build a [`PropPanel`] from the current edge [`ArrowDecorations`].

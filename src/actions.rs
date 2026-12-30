@@ -6,7 +6,8 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::KeyEvent;
+use ratatui::crossterm::event::KeyEvent;
+use ratcn::InputState;
 
 use crate::export_import_content::SupportedEmbeddingType;
 use crate::geometry::Dir;
@@ -136,8 +137,10 @@ pub enum Action {
     /// Open the "copy as" format-picker modal.  Operates on the whole scene
     /// (all nodes) regardless of the current selection state.
     StartCopyAs,
+    /// Move the highlight in the `CopyAsModal` format list.
+    CopyAsCursor(CopyFormat),
     /// Perform the actual copy-to-clipboard with the given format wrapper.
-    /// Dispatched internally by the focused item in the `CopyAsModal` panel.
+    /// Emitted by the `CopyAsModal` format list when a format is chosen.
     CopyAs(CopyFormat),
 
     // ── Application ───────────────────────────────────────────────────────────
@@ -152,6 +155,8 @@ pub enum Action {
     /// Always open the save-file modal, pre-filling the input from
     /// `AppState::working_file` when it is set (Save As).
     OpenSaveAsModal,
+    /// The save modal's filename input was edited (text or cursor).
+    SaveModalInput(InputState),
     /// Confirm the filename typed in the save modal and write the file.
     SaveModalConfirm,
     /// Cancel the save modal and restore the previous mode without saving.
@@ -161,4 +166,12 @@ pub enum Action {
     SaveSceneTo(PathBuf),
     /// Deserialize `scene.kontur` and replace the current scene.
     LoadScene,
+
+    // ── Startup file selection ────────────────────────────────────────────────
+    /// The fuzzy-match query was edited (text or cursor) in `Mode::FileSelection`.
+    FileSelectionQuery(InputState),
+    /// Move the highlight to a candidate (an index into the scanned items).
+    FileSelectionCursor(usize),
+    /// Load the candidate at the given index into the scanned items.
+    FileSelectionConfirm(usize),
 }

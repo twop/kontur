@@ -1,12 +1,73 @@
-use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
+use ratcn::InputState;
 
 use crate::startup_selection::io_scan_diagram_files::DiagramScanItem;
 
+/// Fuzzy-finder state for the startup file picker.
+///
+/// Candidates are identified by their index into `items`, so the cursor keeps
+/// pointing at the same file while re-ranking reorders the visible list.
 #[derive(Clone)]
 pub struct FuzzyMatchingFiles {
-    pattern: String,
+    query: InputState,
     items: Vec<DiagramScanItem>,
-    candidates: Vec<DiagramScanItem>,
+    /// Indices into `items`, ranked best match first.
+    candidates: Vec<usize>,
+    /// Index into `items` of the highlighted candidate; `None` until the user
+    /// moves the highlight (the palette then highlights the best match).
+    cursor: Option<usize>,
+}
+
+impl FuzzyMatchingFiles {
+    /// Build a fresh matcher over `items` with an empty query (all items
+    /// shown, unscored, in original order).
+    pub fn new(items: Vec<DiagramScanItem>) -> Self {
+        let candidates = (0..items.len()).collect();
+        Self {
+            query: InputState::default(),
+            items,
+            candidates,
+            cursor: None,
+        }
+    }
+
+    /// Store the edited query, re-ranking only when its text changed (the
+    /// state is also re-emitted for cursor-only movements).
+    pub fn set_query(&mut self, query: InputState) {
+        let changed = query.value() != self.query.value();
+        self.query = query;
+        if changed {
+            self.candidates = rank_indices(self.query.value(), &self.items)
+                .into_iter()
+                .map(|(idx, _score)| idx)
+                .collect();
+        }
+    }
+
+    /// Move the highlight to the item at `idx` (an index into `items`).
+    pub fn set_cursor(&mut self, idx: usize) {
+        self.cursor = Some(idx);
+    }
+
+    /// The query typed so far.
+    pub fn query(&self) -> &InputState {
+        &self.query
+    }
+
+    /// The highlighted item's index into `items`, if the user moved it.
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    /// The current ranked, filtered candidates as `(index, item)` pairs.
+    pub fn candidates(&self) -> impl Iterator<Item = (usize, &DiagramScanItem)> {
+        self.candidates.iter().map(|&idx| (idx, &self.items[idx]))
+    }
+
+    /// The item at `idx` (an index into `items`).
+    pub fn item(&self, idx: usize) -> Option<&DiagramScanItem> {
+        self.items.get(idx)
+    }
 }
 
 #[derive(Clone)]
@@ -67,27 +128,35 @@ fn path_depth(item: &DiagramScanItem) -> usize {
 /// The function is pure: it does not perform IO, mutate state, or rely on
 /// any global mutable state.
 pub fn fuzzy_match_files(pattern: &str, items: &[DiagramScanItem]) -> Vec<(DiagramScanItem, i64)> {
+    rank_indices(pattern, items)
+        .into_iter()
+        .map(|(idx, score)| (items[idx].clone(), score))
+        .collect()
+}
+
+/// [`fuzzy_match_files`], returning indices into `items` instead of clones.
+fn rank_indices(pattern: &str, items: &[DiagramScanItem]) -> Vec<(usize, i64)> {
     if pattern.is_empty() {
-        return items.iter().map(|item| (item.clone(), 0)).collect();
+        return (0..items.len()).map(|idx| (idx, 0)).collect();
     }
 
     let matcher = SkimMatcherV2::default();
 
-    let mut scored: Vec<(DiagramScanItem, i64)> = items
+    let mut scored: Vec<(usize, i64)> = items
         .iter()
-        .filter_map(|item| {
+        .enumerate()
+        .filter_map(|(idx, item)| {
             let key = match_key(item);
-            matcher
-                .fuzzy_match(&key, pattern)
-                .map(|score| (item.clone(), score))
+            matcher.fuzzy_match(&key, pattern).map(|score| (idx, score))
         })
         .collect();
 
     // Sort descending: highest score first, then prefer NativeSource, then
     // shallower paths.
-    scored.sort_by(|(a, score_a), (b, score_b)| {
+    scored.sort_by(|&(a, score_a), &(b, score_b)| {
+        let (a, b) = (&items[a], &items[b]);
         score_b
-            .cmp(score_a)
+            .cmp(&score_a)
             .then_with(|| variant_rank(b).cmp(&variant_rank(a)))
             .then_with(|| path_depth(a).cmp(&path_depth(b)))
     });

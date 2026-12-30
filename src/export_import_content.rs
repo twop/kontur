@@ -396,6 +396,41 @@ pub fn format_embedded_diagram(
     }
 }
 
+// ── Host-file resync ──────────────────────────────────────────────────────────
+
+/// Re-render `diagram_text` into the embedded block inside `host_content` that
+/// backlinks to `backlink_source`, returning the updated host file contents.
+///
+/// The host file is re-scanned fresh (rather than trusting a possibly-stale
+/// `buf_position`) so this is safe to call even if the host file changed
+/// since it was last scanned. Returns `None` if no embedding matching
+/// `backlink_source` is found — the caller should treat this as "nothing to
+/// update" rather than an error.
+pub fn resync_backlink_host_file(
+    host_content: &str,
+    backlink_source: &std::path::Path,
+    embedding_type: SupportedEmbeddingType,
+    diagram_text: &str,
+) -> Option<String> {
+    let embeddings = scan_for_embeddings(host_content, embedding_type);
+    let embedding = embeddings.iter().find(|e| e.source == backlink_source)?;
+
+    let rendered = format_embedded_diagram(
+        diagram_text,
+        Some(embedding_type),
+        Some(&embedding.source),
+        embedding.indent_cols,
+        embedding.rust_comment_style,
+    );
+
+    Some(format!(
+        "{}{}{}",
+        &host_content[..embedding.buf_position.start],
+        rendered,
+        &host_content[embedding.buf_position.end..]
+    ))
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

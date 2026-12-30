@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 
 use crate::actions::CopyFormat;
 use crate::geometry::{Padding, SPoint, SRect};
+use crate::startup_selection::io_scan_diagram_files::Backlink;
 use crate::startup_selection::select_diagram_file::FileSelectionState;
 pub use crate::viewport::{AnimationConfig, Viewport};
 
@@ -308,18 +309,18 @@ pub enum Mode {
     Normal,
     /// Single-line filename input for saving the scene.
     ///
-    /// `textarea` holds the filename stem the user is typing.
+    /// `input` holds the filename stem the user is typing.
     /// `prev` is the mode to restore on Cancel (Esc).
     SaveModal {
-        textarea: ratatui_textarea::TextArea<'static>,
+        input: ratcn::InputState,
         prev: Box<Mode>,
     },
     /// Format-picker modal for copying the whole scene as formatted text.
     ///
-    /// `panel` drives the option-selection UI (reuses [`crate::prop_panel::PropPanel`]).
+    /// `cursor` is the highlighted format in the picker list.
     /// `prev` is the mode to restore on Cancel (Esc) or after a successful copy.
     CopyAsModal {
-        panel: crate::prop_panel::PropPanel,
+        cursor: CopyFormat,
         prev: Box<Mode>,
     },
     SelectedBlock(NodeId, BlockMode),
@@ -374,25 +375,35 @@ pub struct PropPanelCoord {
 
 // ── Application state ─────────────────────────────────────────────────────────
 
+enum ProjectSource {
+    /// Project was initiated by a .ktr file
+    NativeSource(PathBuf),
+    /// Project was opened via a backlink (like .md or .rs files)
+    Backlink(Backlink),
+}
+
 pub struct AppState {
     ids: (NodeId, EdgeId),
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub vp: Viewport,
     pub mode: Mode,
-    /// The file path most recently saved to / loaded from.  `None` means the
-    /// scene has never been persisted.  Not serialized — managed by `main.rs`.
+
+    /// Path to .ktr file, None -> hasn't saved yet
     pub working_file: Option<PathBuf>,
+    /// Backlink used to open the scene
+    pub working_backlink: Option<Backlink>,
+
     /// Properties (and panel cursor) from the last node prop-panel session.
     /// Applied automatically when creating new nodes.
     pub last_node_props: Option<(PropPanelCoord, NodeProperties)>,
     /// Properties (and panel cursor) from the last edge prop-panel session.
     /// Applied automatically when creating new edges.
     pub last_edge_props: Option<(PropPanelCoord, ArrowDecorations)>,
-    /// Format (and panel cursor) from the last "copy as" session.
+    /// Highlighted format from the last "copy as" session.
     /// Restored when the modal is re-opened so the cursor remembers the last
     /// format the user picked.
-    pub last_copy_as: Option<PropPanelCoord>,
+    pub last_copy_as: Option<CopyFormat>,
 }
 
 impl AppState {
@@ -407,6 +418,7 @@ impl AppState {
             last_node_props: None,
             last_edge_props: None,
             last_copy_as: None,
+            working_backlink: None,
         }
     }
 
@@ -438,6 +450,7 @@ impl AppState {
             last_node_props: None,
             last_edge_props: None,
             last_copy_as: None,
+            working_backlink: None,
         }
     }
 }

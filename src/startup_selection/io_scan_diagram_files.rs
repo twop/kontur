@@ -8,7 +8,7 @@ pub enum FileScanError {
     IO(io::Error),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backlink {
     pub source_path: PathBuf,
     pub file_path: PathBuf,
@@ -59,7 +59,7 @@ pub fn io_scan_path_for_kontur_files(path: PathBuf) -> Result<Vec<DiagramScanIte
             }
         }
     }
-    todo!()
+    Ok(items)
 }
 
 impl From<io::Error> for FileScanError {
